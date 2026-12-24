@@ -1,0 +1,49 @@
+# Deploys flightlog as a private companion to the Tronbyt server.
+#
+# There is deliberately no [[services]] block and no public IP: the only thing
+# that needs to reach this is the Tronbyt server, and both sit in the same Fly
+# organization, so it is reachable at http://flightlog-bwhite1772.internal:8470
+# over Fly's private 6PN network and not from the internet at all.
+#
+# The bare name "flightlog" is taken - Fly app names are globally unique - so
+# this matches the tronbyt-bwhite1772 convention.
+
+app = "flightlog-bwhite1772"
+# Region affects latency only - the airspace watched is set by FLIGHTLOG_LAT/LON
+# and polled over the public internet, so this does not need to be near Atlanta.
+# iad is the closest region Fly still offers to both ATL and the dfw region the
+# Tronbyt server runs in; 6PN spans regions, so they still reach each other.
+primary_region = "iad"
+
+[build]
+
+[env]
+  FLIGHTLOG_LAT = "33.733695"
+  FLIGHTLOG_LON = "-84.342482"
+  # Wide ring is what gets logged and gives route lookups time to resolve
+  # before an aircraft is overhead; the display narrows it to DISPLAY_MI.
+  FLIGHTLOG_RADIUS_NM = "27"
+  FLIGHTLOG_DISPLAY_MI = "2"
+  FLIGHTLOG_DISPLAY_WINDOW_SEC = "60"
+  FLIGHTLOG_POLL_SEC = "15"
+  FLIGHTLOG_PORT = "8470"
+  FLIGHTLOG_HOME_ICAO = "KATL"
+  FLIGHTLOG_HOME_IATA = "ATL"
+  FLIGHTLOG_DB = "/data/flightlog.db"
+  # Bind dual-stack; 6PN is IPv6-only and would not see an IPv4-only listener.
+  FLIGHTLOG_BIND = "::"
+
+[mounts]
+  source = "flightlog_data"
+  destination = "/data"
+
+# This is a poller, not a request-driven service: it has to stay up to keep
+# logging, so the usual scale-to-zero behaviour would defeat the whole point.
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
+
+[machine]
+  auto_stop_machines = false
+  auto_start_machines = false
+  min_machines_running = 1

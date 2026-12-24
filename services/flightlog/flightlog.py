@@ -1,0 +1,866 @@
+#!/usr/bin/env python3
+"""flightlog - a local ADS-B logger and route-enrichment sidecar.
+
+Polls a free community ADS-B feed for aircraft near home, logs every sighting to
+SQLite, groups them into passes (one airframe crossing the local airspace), and
+resolves each pass to an origin/destination pair.
+
+It exists because raw ADS-B does not broadcast a route. The free callsign->route
+databases are static schedule snapshots, and recycled flight numbers make them
+badly stale: measured near ATL, only ~2 of 13 lookups named a route that was
+physically possible for the aircraft observed. Logging over time fixes that,
+because an aircraft's own vertical profile tells us which end of its route we
+are sitting under, and that is ground truth no external database can contradict.
+
+Standard library only, so it runs under any python3.9+ with no install step.
+
+Endpoints:
+    GET /overhead  - nearest airborne aircraft right now, route-enriched
+    GET /stats     - counts and leaderboards over the logged history
+    GET /health    - poller liveness
+
+Configuration is entirely by environment variable; see CONFIG below.
+"""
+
+import json
+import os
+import socket
+import sqlite3
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# --------------------------------------------------------------------------
+# Config
+# --------------------------------------------------------------------------
+
+HOME_LAT = float(os.environ.get("FLIGHTLOG_LAT", "33.733695"))
+HOME_LON = float(os.environ.get("FLIGHTLOG_LON", "-84.342482"))
+RADIUS_NM = int(os.environ.get("FLIGHTLOG_RADIUS_NM", "27"))
+
+# The display only cares about aircraft that came genuinely overhead, but we
+# keep polling the wide ring above and narrow it here instead of asking the feed
+# for a small radius. Resolving a route costs an HTTP round trip, and an
+# airliner crosses a 2-mile ring in about a minute - far too little time to look
+# one up on arrival. Seeing it 20 miles out means the route is already cached by
+# the time it is overhead. One feed request either way.
+STATUTE_MI_PER_NM = 1.15078
+DISPLAY_MI = float(os.environ.get("FLIGHTLOG_DISPLAY_MI", "2"))
+DISPLAY_WINDOW_SEC = int(os.environ.get("FLIGHTLOG_DISPLAY_WINDOW_SEC", "60"))
+PORT = int(os.environ.get("FLIGHTLOG_PORT", "8470"))
+
+# Default to dual-stack. Fly.io's private 6PN network is IPv6-only, so binding
+# IPv4 alone makes the service unreachable at <app>.internal; "::" with
+# IPV6_V6ONLY off serves both families and still works on a laptop.
+BIND = os.environ.get("FLIGHTLOG_BIND", "::")
+DB_PATH = os.environ.get("FLIGHTLOG_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "flightlog.db"))
+# Measured from the log: traffic inside the display ring is on approach or
+# climbout at ~250kt, crossing a 2-mile ring in about 58 seconds. A 30s poll
+# catches such a pass only once or twice and can miss a fast one entirely, so
+# sample often enough that nothing slips between polls.
+POLL_SEC = int(os.environ.get("FLIGHTLOG_POLL_SEC", "15"))
+
+# The airport we sit under. Used to correct stale route data: if we watched an
+# aircraft descend into our airspace, we know where it landed regardless of what
+# a schedule database claims.
+HOME_ICAO = os.environ.get("FLIGHTLOG_HOME_ICAO", "KATL").upper()
+HOME_IATA = os.environ.get("FLIGHTLOG_HOME_IATA", "ATL").upper()
+
+OPENSKY_ID = os.environ.get("OPENSKY_CLIENT_ID", "")
+OPENSKY_SECRET = os.environ.get("OPENSKY_CLIENT_SECRET", "")
+
+# The free tier allows 4,000 credits/day and this whole project exists because
+# an API quota got burned through, so cap lookups well short of it and degrade
+# to adsbdb rather than start failing. Only aircraft that actually reach the
+# display ring are worth a lookup; the wide ring is logged, not shown.
+OPENSKY_DAILY_MAX = int(os.environ.get("OPENSKY_DAILY_MAX", "2000"))
+OPENSKY_LOOKUP_MARGIN = 1.5
+
+# Aircraft below this are on the ground or still on the roll. At a hub roughly
+# half of everything in range is taxiing and is not "overhead".
+MIN_ALT_FT = 500
+
+# A gap longer than this means the airframe left and came back: a new pass.
+PASS_GAP_SEC = 1800
+
+# Sightings are the bulky table; keep a rolling window.
+RETAIN_SIGHTING_DAYS = int(os.environ.get("FLIGHTLOG_RETAIN_DAYS", "30"))
+
+ADSB_FEEDS = [
+    ("https://api.adsb.lol/v2/lat/{lat}/lon/{lon}/dist/{nm}", "ac"),
+    ("https://opendata.adsb.fi/api/v2/lat/{lat}/lon/{lon}/dist/{nm}", "aircraft"),
+]
+ADSBDB_BASE = "https://api.adsbdb.com/v0"
+OPENSKY_TOKEN_URL = "https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token"
+OPENSKY_API = "https://opensky-network.org/api"
+
+USER_AGENT = "flightlog/1.0 (personal pixel display; stdlib urllib)"
+
+# Most North American ICAO identifiers are just the IATA code with a prefix
+# letter, which covers essentially all traffic near a US hub. Everything else
+# needs a lookup, so carry a small table of the long-haul airports that
+# realistically show up overhead and fall back to the raw ICAO code.
+ICAO_IATA_AIRPORTS = {
+    "EGLL": "LHR", "EGKK": "LGW", "EHAM": "AMS", "LFPG": "CDG", "EDDF": "FRA",
+    "EDDM": "MUC", "LEMD": "MAD", "LEBL": "BCN", "LIRF": "FCO", "LSZH": "ZRH",
+    "EIDW": "DUB", "LPPT": "LIS", "EKCH": "CPH", "ESSA": "ARN", "LTFM": "IST",
+    "OMDB": "DXB", "OTHH": "DOH", "OERK": "RUH", "RJTT": "HND", "RJAA": "NRT",
+    "RKSI": "ICN", "ZBAA": "PEK", "ZSPD": "PVG", "VHHH": "HKG", "WSSS": "SIN",
+    "YSSY": "SYD", "NZAA": "AKL", "SBGR": "GRU", "SAEZ": "EZE", "SKBO": "BOG",
+    "MMMX": "MEX", "MPTO": "PTY", "MKJS": "MBJ", "MDSD": "SDQ", "TJSJ": "SJU",
+    "MUHA": "HAV", "MROC": "SJO", "MGGT": "GUA", "SPJC": "LIM", "SEQM": "UIO",
+}
+
+
+def is_icao_airport(code):
+    """True for a real 4-letter ICAO code, false for FAA identifiers like 3GE7."""
+    return len(code or "") == 4 and code.isalpha()
+
+
+def icao_to_iata_airport(icao):
+    """Translate a 4-letter ICAO airport code to a 3-letter IATA code."""
+    if not icao:
+        return ""
+    icao = icao.upper()
+    if len(icao) != 4:
+        return icao
+    if icao in ICAO_IATA_AIRPORTS:
+        return ICAO_IATA_AIRPORTS[icao]
+    # K = contiguous US, C = Canada, P = Alaska/Pacific (PANC -> ANC).
+    if icao[0] in ("K", "C") or (icao[0] == "P" and icao[1] == "A"):
+        return icao[1:]
+    return icao
+
+
+# --------------------------------------------------------------------------
+# Storage
+# --------------------------------------------------------------------------
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sightings (
+    id         INTEGER PRIMARY KEY,
+    hex        TEXT    NOT NULL,
+    pass_id    INTEGER NOT NULL,
+    callsign   TEXT,
+    alt_baro   INTEGER,
+    gs         REAL,
+    track      REAL,
+    baro_rate  INTEGER,
+    lat        REAL,
+    lon        REAL,
+    dst        REAL,
+    seen_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sight_pass ON sightings(pass_id);
+CREATE INDEX IF NOT EXISTS idx_sight_time ON sightings(seen_at);
+
+CREATE TABLE IF NOT EXISTS passes (
+    id          INTEGER PRIMARY KEY,
+    hex         TEXT    NOT NULL,
+    callsign    TEXT,
+    reg         TEXT,
+    type        TEXT,
+    first_seen  INTEGER NOT NULL,
+    last_seen   INTEGER NOT NULL,
+    min_dst     REAL,
+    min_alt     INTEGER,
+    max_alt     INTEGER,
+    phase       TEXT,
+    origin      TEXT,
+    destination TEXT,
+    airline     TEXT,
+    route_src   TEXT,
+    confidence  REAL
+);
+CREATE INDEX IF NOT EXISTS idx_pass_hex  ON passes(hex, last_seen);
+CREATE INDEX IF NOT EXISTS idx_pass_seen ON passes(last_seen);
+
+-- Route lookups are expensive and rate-limited, so they are cached by callsign
+-- and reused across every future pass that shares it.
+CREATE TABLE IF NOT EXISTS routes (
+    callsign    TEXT PRIMARY KEY,
+    origin      TEXT,
+    destination TEXT,
+    airline     TEXT,
+    source      TEXT,
+    updated_at  INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS aircraft (
+    hex          TEXT PRIMARY KEY,
+    reg          TEXT,
+    icao_type    TEXT,
+    manufacturer TEXT,
+    owner        TEXT,
+    updated_at   INTEGER
+);
+"""
+
+
+def connect():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
+
+
+def init_db():
+    conn = connect()
+    with conn:
+        conn.executescript(SCHEMA)
+    conn.close()
+
+
+# --------------------------------------------------------------------------
+# HTTP helpers
+# --------------------------------------------------------------------------
+
+
+def http_json(url, timeout=20, headers=None, data=None):
+    """GET/POST returning parsed JSON, or None on any failure.
+
+    Never raises: the poller must survive a feed going down.
+    """
+    req = urllib.request.Request(url, data=data)
+    req.add_header("User-Agent", USER_AGENT)
+    req.add_header("Accept", "application/json")
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, urllib.error.HTTPError, ValueError, OSError) as exc:
+        log("http failed %s: %s" % (url.split("?")[0], exc))
+        return None
+
+
+def log(msg):
+    print("[flightlog %s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+
+
+# --------------------------------------------------------------------------
+# OpenSky (optional) - observed routes rather than scheduled ones
+# --------------------------------------------------------------------------
+
+
+class OpenSky:
+    """Thin OAuth2 client. Inert unless credentials are configured."""
+
+    def __init__(self):
+        self._token = None
+        self._expires = 0
+        self._lock = threading.Lock()
+        self._day = None
+        self._used = 0
+
+    @property
+    def enabled(self):
+        return bool(OPENSKY_ID and OPENSKY_SECRET)
+
+    def budget(self):
+        """Lookups used today and the cap, rolling over at UTC midnight."""
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        if today != self._day:
+            self._day, self._used = today, 0
+        return self._used, OPENSKY_DAILY_MAX
+
+    def _bearer(self):
+        with self._lock:
+            if self._token and time.time() < self._expires - 60:
+                return self._token
+            body = urllib.parse.urlencode({
+                "grant_type": "client_credentials",
+                "client_id": OPENSKY_ID,
+                "client_secret": OPENSKY_SECRET,
+            }).encode()
+            data = http_json(
+                OPENSKY_TOKEN_URL,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data=body,
+            )
+            if not data or "access_token" not in data:
+                log("opensky auth failed")
+                return None
+            self._token = data["access_token"]
+            self._expires = time.time() + int(data.get("expires_in", 1800))
+            return self._token
+
+    def route_for(self, hex_code, around_ts):
+        """Observed (departure, arrival) ICAO pair for an airframe, or None."""
+        if not self.enabled:
+            return None
+        used, cap = self.budget()
+        if used >= cap:
+            return None
+        token = self._bearer()
+        if not token:
+            return None
+        self._used += 1
+        # OpenSky partitions this endpoint by UTC day and rejects any range
+        # touching more than two of them ("your query will naturally spill into
+        # the 3rd day"), so the window has to stay inside 24h. An end in the
+        # future counts against that too. A day is ample: we only need the leg
+        # the aircraft is currently flying.
+        end = int(around_ts)
+        begin = end - 23 * 3600
+        url = "%s/flights/aircraft?icao24=%s&begin=%d&end=%d" % (
+            OPENSKY_API, hex_code.lower(), begin, end)
+        flights = http_json(url, headers={"Authorization": "Bearer %s" % token})
+        if not flights:
+            return None
+
+        # Pick the flight whose window sits closest to when we saw it, but
+        # prefer one with both endpoints known: the leg still in progress has a
+        # null arrival, while the same leg completed moments later carries the
+        # airport we actually want.
+        best, best_key = None, None
+        for f in flights:
+            first = f.get("firstSeen") or 0
+            last = f.get("lastSeen") or 0
+            if first <= around_ts <= last:
+                gap = 0
+            else:
+                gap = min(abs(around_ts - first), abs(around_ts - last))
+            complete = 0 if (f.get("estDepartureAirport") and
+                             f.get("estArrivalAirport")) else 1
+            key = (gap > 1800, complete, gap)
+            if best_key is None or key < best_key:
+                best, best_key = f, key
+        if not best:
+            return None
+
+        dep = best.get("estDepartureAirport") or ""
+        arr = best.get("estArrivalAirport") or ""
+
+        # OpenSky infers airports from where coverage starts and stops, so a
+        # field with thin low-altitude reception yields a nearby FAA identifier
+        # (e.g. "3GE7") instead of the real ICAO code. An aircraft departs from
+        # wherever it last landed, so the previous leg's arrival is the better
+        # answer when this one is not a proper ICAO code.
+        if not is_icao_airport(dep):
+            first_seen = best.get("firstSeen") or 0
+            prior = [f for f in flights
+                     if (f.get("lastSeen") or 0) <= first_seen
+                     and is_icao_airport(f.get("estArrivalAirport") or "")]
+            if prior:
+                prior.sort(key=lambda f: f.get("lastSeen") or 0, reverse=True)
+                dep = prior[0]["estArrivalAirport"]
+
+        return (dep, arr)
+
+
+OPENSKY = OpenSky()
+
+
+# --------------------------------------------------------------------------
+# Feed polling
+# --------------------------------------------------------------------------
+
+
+def fetch_positions():
+    for url_tmpl, key in ADSB_FEEDS:
+        url = url_tmpl.format(lat=HOME_LAT, lon=HOME_LON, nm=RADIUS_NM)
+        data = http_json(url)
+        if data is not None:
+            return data.get(key) or []
+    return []
+
+
+def airborne(ac):
+    alt = ac.get("alt_baro")
+    if alt is None or alt == "ground" or not isinstance(alt, (int, float)):
+        return False
+    return alt >= MIN_ALT_FT
+
+
+def record_poll(conn, aircraft, now):
+    """Insert sightings and attach each to an open or new pass."""
+    seen = 0
+    for ac in aircraft:
+        if not airborne(ac):
+            continue
+        hex_code = (ac.get("hex") or "").strip().lower()
+        if not hex_code:
+            continue
+        callsign = (ac.get("flight") or "").strip()
+        alt = int(ac.get("alt_baro") or 0)
+        dst = ac.get("dst")
+        dst = float(dst) if dst is not None else None
+
+        row = conn.execute(
+            "SELECT id, last_seen, min_dst, min_alt, max_alt FROM passes "
+            "WHERE hex=? ORDER BY last_seen DESC LIMIT 1", (hex_code,)
+        ).fetchone()
+
+        if row and (now - row["last_seen"]) <= PASS_GAP_SEC:
+            pass_id = row["id"]
+            conn.execute(
+                "UPDATE passes SET last_seen=?, "
+                "min_dst=MIN(COALESCE(min_dst,9999), COALESCE(?,9999)), "
+                "min_alt=MIN(COALESCE(min_alt,99999), ?), "
+                "max_alt=MAX(COALESCE(max_alt,0), ?), "
+                "callsign=COALESCE(NULLIF(?,''), callsign) "
+                "WHERE id=?",
+                (now, dst, alt, alt, callsign, pass_id),
+            )
+        else:
+            cur = conn.execute(
+                "INSERT INTO passes (hex, callsign, reg, type, first_seen, last_seen,"
+                " min_dst, min_alt, max_alt) VALUES (?,?,?,?,?,?,?,?,?)",
+                (hex_code, callsign, ac.get("r") or "", ac.get("t") or "",
+                 now, now, dst, alt, alt),
+            )
+            pass_id = cur.lastrowid
+
+        conn.execute(
+            "INSERT INTO sightings (hex, pass_id, callsign, alt_baro, gs, track,"
+            " baro_rate, lat, lon, dst, seen_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (hex_code, pass_id, callsign, alt, ac.get("gs"), ac.get("track"),
+             ac.get("baro_rate") or ac.get("geom_rate"), ac.get("lat"),
+             ac.get("lon"), dst, now),
+        )
+        seen += 1
+    return seen
+
+
+def infer_phase(conn, pass_id):
+    """Classify a pass from its own track through the ring.
+
+    This is the part no external database can get wrong for us: an aircraft
+    that got steadily closer while losing altitude landed here.
+
+    Deliberately not based on average vertical rate. Arrivals routinely cruise
+    level across most of the ring and only begin descending in the last mile or
+    two, which averages out to roughly level and reads as no information at all.
+    Comparing the endpoints of the pass keeps that signal intact.
+    """
+    rows = conn.execute(
+        "SELECT alt_baro, baro_rate, dst FROM sightings"
+        " WHERE pass_id=? AND dst IS NOT NULL ORDER BY seen_at", (pass_id,)
+    ).fetchall()
+    if not rows:
+        return "unknown"
+
+    alts = [r["alt_baro"] for r in rows if r["alt_baro"] is not None]
+    if not alts:
+        return "unknown"
+    min_alt = min(alts)
+    min_dst = min(r["dst"] for r in rows)
+
+    # Too high to be our traffic, regardless of trend.
+    if min_alt > 15000:
+        return "overflight"
+
+    if len(rows) >= 2:
+        d_alt = rows[-1]["alt_baro"] - rows[0]["alt_baro"]
+        d_dst = rows[-1]["dst"] - rows[0]["dst"]
+        # Closing on us while descending, or pulling away while climbing. The
+        # altitude threshold is loose because the descent may only have started
+        # in the final samples.
+        if d_dst < -1.0 and d_alt < -400:
+            return "arriving"
+        if d_dst > 1.0 and d_alt > 400:
+            return "departing"
+
+    # Short pass, or no clear trend: fall back to the instantaneous rate, which
+    # still catches an aircraft first seen mid-climb or mid-descent.
+    rates = [r["baro_rate"] for r in rows if r["baro_rate"] is not None]
+    if rates:
+        rate = sum(rates) / len(rates)
+        if rate < -400:
+            return "arriving"
+        if rate > 400:
+            return "departing"
+
+    if min_dst > RADIUS_NM:
+        return "overflight"
+    return "local"
+
+
+# --------------------------------------------------------------------------
+# Route resolution
+# --------------------------------------------------------------------------
+
+
+def adsbdb_route(callsign):
+    data = http_json("%s/callsign/%s" % (ADSBDB_BASE, urllib.parse.quote(callsign)))
+    if not data:
+        return None
+    fr = (data.get("response") or {}).get("flightroute")
+    if not fr:
+        return None
+    return (
+        (fr.get("origin") or {}).get("iata_code") or "",
+        (fr.get("destination") or {}).get("iata_code") or "",
+        (fr.get("airline") or {}).get("iata") or "",
+    )
+
+
+def cache_aircraft(conn, hex_code):
+    """Store airframe details once; they never change."""
+    row = conn.execute("SELECT hex FROM aircraft WHERE hex=?", (hex_code,)).fetchone()
+    if row:
+        return
+    data = http_json("%s/aircraft/%s" % (ADSBDB_BASE, hex_code))
+    ac = (data or {}).get("response", {}).get("aircraft") if data else None
+    if not ac:
+        # Plenty of GA airframes are simply absent from adsbdb. Record the miss
+        # so we stop asking on every single poll for the rest of time.
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO aircraft (hex, reg, icao_type,"
+                " manufacturer, owner, updated_at) VALUES (?,'','','','',?)",
+                (hex_code, int(time.time())),
+            )
+        return
+    with conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO aircraft (hex, reg, icao_type, manufacturer,"
+            " owner, updated_at) VALUES (?,?,?,?,?,?)",
+            (hex_code, ac.get("registration") or "", ac.get("icao_type") or "",
+             ac.get("manufacturer") or "", ac.get("registered_owner") or "",
+             int(time.time())),
+        )
+
+
+def resolve_route(conn, pass_row):
+    """Determine origin/destination for a pass, best source first.
+
+    Order matters: OpenSky reports what an airframe actually did, adsbdb reports
+    what its flight number was scheduled to do months ago. Whichever we get, the
+    locally observed phase overrides the end of the route we sit under.
+    """
+    pass_id = pass_row["id"]
+    callsign = (pass_row["callsign"] or "").strip()
+    phase = infer_phase(conn, pass_id)
+
+    origin = dest = airline = ""
+    source = "none"
+
+    # Only aircraft that come near enough to be shown justify a metered lookup;
+    # everything else in the wide ring gets the free database. The margin buys
+    # lead time, and because the display looks back over a window rather than at
+    # an instant, resolving a poll or two after the aircraft arrives is still in
+    # time for it to be rendered.
+    lookup_nm = (DISPLAY_MI / STATUTE_MI_PER_NM) * OPENSKY_LOOKUP_MARGIN
+    min_dst = pass_row["min_dst"]
+    worth_lookup = min_dst is not None and min_dst <= lookup_nm
+
+    cached = conn.execute(
+        "SELECT * FROM routes WHERE callsign=?", (callsign,)
+    ).fetchone() if callsign else None
+
+    if cached:
+        # A miss is cached so an unknown callsign is not re-queried every poll,
+        # but retried eventually in case the upstream database learns it later.
+        stale_miss = (cached["source"] == "none" and
+                      int(time.time()) - (cached["updated_at"] or 0) > 6 * 3600)
+        # An entry built from the free database while the aircraft was still far
+        # out must not block the better lookup now that it is close enough to
+        # earn one.
+        upgradable = worth_lookup and not (cached["source"] or "").startswith("opensky")
+        if stale_miss or upgradable:
+            cached = None
+
+    if cached:
+        origin, dest, airline = cached["origin"], cached["destination"], cached["airline"]
+        source = cached["source"]
+    else:
+        osky = OPENSKY.route_for(pass_row["hex"], pass_row["last_seen"]) if worth_lookup else None
+        if osky and (osky[0] or osky[1]):
+            origin = icao_to_iata_airport(osky[0])
+            dest = icao_to_iata_airport(osky[1])
+            source = "opensky"
+        if (not origin or not dest) and callsign:
+            fallback = adsbdb_route(callsign)
+            if fallback:
+                origin = origin or fallback[0]
+                dest = dest or fallback[1]
+                airline = fallback[2]
+                source = "opensky+adsbdb" if source == "opensky" else "adsbdb"
+        if callsign:
+            with conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO routes (callsign, origin, destination,"
+                    " airline, source, updated_at) VALUES (?,?,?,?,?,?)",
+                    (callsign, origin, dest, airline, source, int(time.time())),
+                )
+
+    # Local observation wins over any database for the end we witnessed.
+    #
+    # If correcting one end would make both ends identical, the cached route was
+    # describing the opposite leg of a turnaround - the aircraft flew out to the
+    # airport we are now watching it return from. We know the end we saw; the
+    # far end is genuinely unknown, so blank it rather than claim ATL>ATL.
+    confidence = 0.9 if source.startswith("opensky") else 0.4
+    if phase == "arriving" and dest != HOME_IATA:
+        dest = HOME_IATA
+        origin = "" if origin == HOME_IATA else origin
+        source += "+observed"
+        confidence = 0.95
+    elif phase == "departing" and origin != HOME_IATA:
+        origin = HOME_IATA
+        dest = "" if dest == HOME_IATA else dest
+        source += "+observed"
+        confidence = 0.95
+
+    with conn:
+        conn.execute(
+            "UPDATE passes SET phase=?, origin=?, destination=?, airline=?,"
+            " route_src=?, confidence=? WHERE id=?",
+            (phase, origin, dest, airline, source, confidence, pass_id),
+        )
+    return origin, dest, airline
+
+
+# --------------------------------------------------------------------------
+# Poller
+# --------------------------------------------------------------------------
+
+STATE = {"last_poll": 0, "last_count": 0, "errors": 0}
+
+
+def prune(conn):
+    cutoff = int(time.time()) - RETAIN_SIGHTING_DAYS * 86400
+    with conn:
+        conn.execute("DELETE FROM sightings WHERE seen_at < ?", (cutoff,))
+
+
+def poll_once(conn):
+    now = int(time.time())
+    aircraft = fetch_positions()
+    if not aircraft:
+        STATE["errors"] += 1
+        return
+    with conn:
+        count = record_poll(conn, aircraft, now)
+    STATE["last_poll"] = now
+    STATE["last_count"] = count
+
+    # Enrich the nearest few active passes. This re-runs every poll rather than
+    # only on first sight, because the phase is what corrects the route and it
+    # is not knowable early: an arrival looks level until it starts down. The
+    # external lookup is cached by callsign, so repeating this costs nothing but
+    # a re-read of the aircraft's own track.
+    rows = conn.execute(
+        "SELECT * FROM passes WHERE last_seen >= ?"
+        " ORDER BY min_dst ASC LIMIT 5", (now - POLL_SEC * 2,)
+    ).fetchall()
+    for row in rows:
+        resolve_route(conn, row)
+        cache_aircraft(conn, row["hex"])
+
+
+def poller():
+    conn = connect()
+    last_prune = 0
+    while True:
+        try:
+            poll_once(conn)
+            if time.time() - last_prune > 3600:
+                prune(conn)
+                last_prune = time.time()
+        except Exception as exc:  # keep the thread alive no matter what
+            STATE["errors"] += 1
+            log("poll error: %r" % exc)
+        time.sleep(POLL_SEC)
+
+
+# --------------------------------------------------------------------------
+# HTTP API
+# --------------------------------------------------------------------------
+
+
+def describe_pass(conn, row, now, closest_nm=None):
+    """Shape one pass plus its most recent sighting for the API."""
+    latest = conn.execute(
+        "SELECT alt_baro, gs, track, dst, baro_rate, seen_at FROM sightings"
+        " WHERE pass_id=? ORDER BY seen_at DESC LIMIT 1", (row["id"],)
+    ).fetchone()
+    if not latest:
+        return None
+
+    dst_nm = closest_nm if closest_nm is not None else latest["dst"]
+    return {
+        "callsign": (row["callsign"] or "").strip(),
+        "hex": row["hex"],
+        "reg": row["reg"] or "",
+        "type": row["type"] or "",
+        "manufacturer": row["manufacturer"] if "manufacturer" in row.keys() else "",
+        "owner": row["owner"] if "owner" in row.keys() else "",
+        "origin": row["origin"] or "",
+        "destination": row["destination"] or "",
+        "airline": row["airline"] or "",
+        "route_source": row["route_src"] or "none",
+        "confidence": row["confidence"] or 0.0,
+        "phase": row["phase"] or "unknown",
+        "alt_ft": latest["alt_baro"],
+        "gs_kt": int(latest["gs"]) if latest["gs"] is not None else 0,
+        "track": latest["track"],
+        "vert_rate": latest["baro_rate"],
+        "dst_nm": dst_nm,
+        "closest_mi": round((closest_nm if closest_nm is not None else latest["dst"] or 0)
+                            * STATUTE_MI_PER_NM, 2),
+        "age_sec": now - row["last_seen"],
+    }
+
+
+def current_overhead(conn):
+    now = int(time.time())
+    row = conn.execute(
+        "SELECT p.*, a.manufacturer, a.owner FROM passes p"
+        " LEFT JOIN aircraft a ON a.hex = p.hex"
+        " WHERE p.last_seen >= ? ORDER BY p.min_dst ASC LIMIT 1",
+        (now - POLL_SEC * 3,),
+    ).fetchone()
+    if not row:
+        return None
+    return describe_pass(conn, row, now)
+
+
+def recent_overhead(conn, within_mi, window_sec):
+    """Every aircraft that came within within_mi during the last window_sec.
+
+    Keyed on closest approach inside the window rather than current position: an
+    aircraft that passed directly overhead 40 seconds ago is exactly what this
+    is meant to surface, even though it is now several miles away.
+    """
+    now = int(time.time())
+    cutoff = now - window_sec
+    within_nm = within_mi / STATUTE_MI_PER_NM
+
+    rows = conn.execute(
+        "SELECT p.*, a.manufacturer, a.owner, MIN(s.dst) AS closest"
+        " FROM sightings s"
+        " JOIN passes p ON p.id = s.pass_id"
+        " LEFT JOIN aircraft a ON a.hex = p.hex"
+        " WHERE s.seen_at >= ? AND s.dst <= ?"
+        " GROUP BY p.id ORDER BY closest ASC",
+        (cutoff, within_nm),
+    ).fetchall()
+
+    flights = []
+    for row in rows:
+        item = describe_pass(conn, row, now, closest_nm=row["closest"])
+        if item:
+            flights.append(item)
+    return {
+        "flights": flights,
+        "count": len(flights),
+        "within_mi": within_mi,
+        "window_sec": window_sec,
+    }
+
+
+def stats(conn):
+    now = int(time.time())
+    day = now - 86400
+    week = now - 7 * 86400
+
+    def scalar(sql, args=()):
+        r = conn.execute(sql, args).fetchone()
+        return r[0] if r else 0
+
+    top_types = conn.execute(
+        "SELECT type, COUNT(*) n FROM passes WHERE last_seen>=? AND type!=''"
+        " GROUP BY type ORDER BY n DESC LIMIT 5", (week,)
+    ).fetchall()
+    top_airlines = conn.execute(
+        "SELECT airline, COUNT(*) n FROM passes WHERE last_seen>=? AND airline!=''"
+        " GROUP BY airline ORDER BY n DESC LIMIT 5", (week,)
+    ).fetchall()
+    rare = conn.execute(
+        "SELECT type, COUNT(*) n FROM passes WHERE type!='' GROUP BY type"
+        " HAVING n=1 ORDER BY MAX(last_seen) DESC LIMIT 5"
+    ).fetchall()
+
+    return {
+        "passes_today": scalar("SELECT COUNT(*) FROM passes WHERE last_seen>=?", (day,)),
+        "passes_week": scalar("SELECT COUNT(*) FROM passes WHERE last_seen>=?", (week,)),
+        "passes_total": scalar("SELECT COUNT(*) FROM passes"),
+        "distinct_airframes": scalar("SELECT COUNT(DISTINCT hex) FROM passes"),
+        "sightings_total": scalar("SELECT COUNT(*) FROM sightings"),
+        "closest_today_nm": scalar(
+            "SELECT MIN(min_dst) FROM passes WHERE last_seen>=?", (day,)),
+        "top_types_week": [dict(r) for r in top_types],
+        "top_airlines_week": [dict(r) for r in top_airlines],
+        "one_offs": [dict(r) for r in rare],
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _send(self, payload, code=200):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+        conn = connect()
+        try:
+            if path == "/overhead":
+                data = current_overhead(conn)
+                self._send(data or {"empty": True})
+            elif path == "/recent":
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                within = float(q.get("within_mi", [DISPLAY_MI])[0])
+                window = int(q.get("since_sec", [DISPLAY_WINDOW_SEC])[0])
+                self._send(recent_overhead(conn, within, window))
+            elif path == "/stats":
+                self._send(stats(conn))
+            elif path in ("/health", "/"):
+                self._send({
+                    "ok": STATE["last_poll"] > 0 and (time.time() - STATE["last_poll"]) < POLL_SEC * 4,
+                    "last_poll_age_sec": int(time.time() - STATE["last_poll"]) if STATE["last_poll"] else None,
+                    "tracked_last_poll": STATE["last_count"],
+                    "errors": STATE["errors"],
+                    "opensky": OPENSKY.enabled,
+                    "opensky_lookups_today": OPENSKY.budget()[0],
+                    "opensky_daily_cap": OPENSKY.budget()[1],
+                    "home": {"lat": HOME_LAT, "lon": HOME_LON, "radius_nm": RADIUS_NM,
+                             "iata": HOME_IATA},
+                })
+            else:
+                self._send({"error": "not found"}, 404)
+        finally:
+            conn.close()
+
+    def log_message(self, fmt, *args):  # quiet; the poller does the talking
+        pass
+
+
+class Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6 if ":" in BIND else socket.AF_INET
+    daemon_threads = True
+
+    def server_bind(self):
+        if self.address_family == socket.AF_INET6:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        ThreadingHTTPServer.server_bind(self)
+
+
+def main():
+    init_db()
+    log("db=%s home=%.4f,%.4f r=%dnm poll=%ds opensky=%s"
+        % (DB_PATH, HOME_LAT, HOME_LON, RADIUS_NM, POLL_SEC, OPENSKY.enabled))
+    threading.Thread(target=poller, daemon=True).start()
+    server = Server((BIND, PORT), Handler)
+    log("listening on [%s]:%d" % (BIND, PORT))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        log("shutting down")
+
+
+if __name__ == "__main__":
+    main()
