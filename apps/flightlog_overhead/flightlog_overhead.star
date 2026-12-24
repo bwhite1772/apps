@@ -110,7 +110,7 @@ def get_schema():
             schema.Text(
                 id = "sidecar_url",
                 name = "Flightlog URL (optional)",
-                desc = "e.g. http://flightlog.internal:8470 - gives corrected routes and recent-pass history. Leave blank to query the public feeds directly.",
+                desc = "e.g. http://flightlog-bwhite1772.internal:8470 - gives corrected routes and recent-pass history. Leave blank to query the public feeds directly.",
                 icon = "database",
                 default = "",
             ),
@@ -157,6 +157,7 @@ def render_flight_list(flights):
             alt_ft = int(f.get("alt_ft") or 0),
             gspeed = int(f.get("gs_kt") or 0),
             iata = f.get("airline") or "",
+            inbound = f.get("inbound") or False,
         ))
 
     frames = []
@@ -170,6 +171,7 @@ def render_flight_list(flights):
             gspeed = int(f.get("gs_kt") or 0),
             iata = f.get("airline") or "",
             scroll = False,
+            inbound = f.get("inbound") or False,
         )
 
         # Animation advances one child per frame, so holding a flight on screen
@@ -350,7 +352,7 @@ def render_flight(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata):
         child = flight_widget(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata),
     )
 
-def flight_widget(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata, scroll = True):
+def flight_widget(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata, scroll = True, inbound = False):
     if not iata:
         iata = resolve_iata("", flight_num)
     logo_bytes = fetch_logo(iata)
@@ -382,7 +384,10 @@ def flight_widget(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata, s
                     render.Box(width = 6, height = 16),
                     render.Column(
                         children = [
-                            line(flight_num, "#FFFFFF"),
+                            # Amber rather than white when the aircraft has not
+                            # arrived yet, so the display is not claiming
+                            # something is overhead while it is still inbound.
+                            line(flight_num, "#FFAA00" if inbound else "#FFFFFF"),
                             line(route, "#00CCFF"),
                         ],
                     ),
