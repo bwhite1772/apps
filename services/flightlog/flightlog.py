@@ -56,6 +56,11 @@ DISPLAY_WINDOW_SEC = int(os.environ.get("FLIGHTLOG_DISPLAY_WINDOW_SEC", "60"))
 # to the display, which matters because the app only gets the screen for a few
 # seconds out of every rotation through the other apps.
 INBOUND_LEAD_SEC = int(os.environ.get("FLIGHTLOG_INBOUND_LEAD_SEC", "90"))
+
+# Routes are looked up this many times further ahead than aircraft are
+# announced, so the answer is cached before anyone sees the flight rather than
+# arriving while it is already on screen.
+LOOKUP_LEAD_FACTOR = 3
 PORT = int(os.environ.get("FLIGHTLOG_PORT", "8470"))
 
 # Default to dual-stack. Fly.io's private 6PN network is IPv6-only, so binding
@@ -804,12 +809,16 @@ def resolve_route(conn, pass_row):
 
     # An aircraft announced as inbound is on screen, so it needs a route even
     # though it is still miles away - at jet speeds a 90-second warning means
-    # six to eight miles out, far outside the ring gate. Gating on the same
-    # prediction the display uses keeps lookups aligned with what is shown,
-    # rather than widening the radius and paying for aircraft merely passing by.
+    # six to eight miles out, far outside the ring gate.
+    #
+    # The lookup window is deliberately wider than the announcement window. If
+    # both fired at the same moment the flight would reach the screen and the
+    # lookup would only then start, so it would render "???" until the answer
+    # came back - which is exactly what happened at first. Starting earlier
+    # gives the route time to be cached before anyone sees the aircraft.
     if not worth_lookup:
         eta = eta_to_ring(conn, pass_id, display_nm)
-        worth_lookup = eta is not None and eta <= INBOUND_LEAD_SEC
+        worth_lookup = eta is not None and eta <= INBOUND_LEAD_SEC * LOOKUP_LEAD_FACTOR
 
     cached = conn.execute(
         "SELECT * FROM routes WHERE callsign=?", (callsign,)
@@ -824,11 +833,15 @@ def resolve_route(conn, pass_row):
         # out must not block the better lookup now that it is close enough to
         # earn one - but ask OpenSky about a given callsign at most once every
         # few hours. Retrying on every poll is what exhausted the quota.
+        #
+        # An FR24 answer is final. Without this an aircraft already resolved by
+        # FR24 is re-queried on every poll for as long as it stays in range,
+        # spending a credit each time for an answer we already hold.
+        source_so_far = (cached["source"] or "")
+        already_best = source_so_far.startswith(("fr24", "opensky"))
         tried = cached["opensky_tried_at"] if "opensky_tried_at" in cached.keys() else None
         recently_tried = tried is not None and (int(time.time()) - tried) < OPENSKY_RETRY_SEC
-        upgradable = (worth_lookup
-                      and not (cached["source"] or "").startswith("opensky")
-                      and not recently_tried)
+        upgradable = worth_lookup and not already_best and not recently_tried
         if stale_miss or upgradable:
             cached = None
 
@@ -949,7 +962,7 @@ def poll_once(conn):
     # nothing but a few local queries.
     rows = conn.execute(
         "SELECT * FROM passes WHERE last_seen >= ?"
-        " ORDER BY min_dst ASC LIMIT 15", (now - POLL_SEC * 2,)
+        " ORDER BY min_dst ASC LIMIT 40", (now - POLL_SEC * 2,)
     ).fetchall()
     for row in rows:
         resolve_route(conn, row)
@@ -974,6 +987,17 @@ def poller():
 # --------------------------------------------------------------------------
 # HTTP API
 # --------------------------------------------------------------------------
+
+
+def route_was_attempted(row):
+    """Whether we have already tried to resolve this pass's route.
+
+    Distinguishes "no route yet" from "no route exists". A general aviation
+    flight with no filed plan genuinely has no route and should display as
+    unknown, but an airliner whose lookup is still in flight should not be put
+    on screen as "???" only to correct itself a few seconds later.
+    """
+    return bool(row["route_src"])
 
 
 def describe_pass(conn, row, now, closest_nm=None):
@@ -1099,6 +1123,8 @@ def inbound_passes(conn, within_nm, lead_sec, now, exclude_ids):
     for row in rows:
         if row["id"] in exclude_ids:
             continue
+        if not route_was_attempted(row):
+            continue
         recent = conn.execute(
             "SELECT dst, seen_at FROM sightings WHERE pass_id=? AND dst IS NOT NULL"
             " ORDER BY seen_at DESC LIMIT 2", (row["id"],)
@@ -1154,6 +1180,8 @@ def recent_overhead(conn, within_mi, window_sec):
     flights = []
     seen_ids = set()
     for row in rows:
+        if not route_was_attempted(row):
+            continue
         item = describe_pass(conn, row, now, closest_nm=row["closest"])
         if item:
             item["inbound"] = False
