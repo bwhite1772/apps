@@ -56,7 +56,11 @@ def main(config):
 
 def render_page(entries):
     rows = [render_row(e) for e in entries]
-    while len(rows) < ROWS_PER_PAGE:
+
+    # Pad to a full page. A for-range rather than a while loop because the
+    # stock Starlark dialect has no while, so the app fails to load under a
+    # plain `pixlet render` even though the server's build allows it.
+    for _ in range(ROWS_PER_PAGE - len(rows)):
         rows.append(render.Box(width = 64, height = 8))
 
     return animation.Transformation(
@@ -109,6 +113,39 @@ def render_row(entry):
         ],
     )
 
+def is_reportable_closure(reason):
+    """True only for an unexpected, whole-airport closure.
+
+    The FAA returns NOTAM text, and two kinds of entry are not worth a row on a
+    four-row display:
+
+    "AP CLSD TO <something>" is closed only to that something - a single
+    aircraft type, or transient GA, or unscheduled operations - rather than
+    closed outright. The grammar is the tell; bare "AP CLSD" is the real thing.
+
+    "DLY" marks a recurring daily window, such as a noise curfew. The airport
+    does shut, but on a published schedule every day, so it is not news.
+
+    Examples seen live:
+      SNA AD AP CLSD DLY 0700-1415        -> daily curfew, drop
+      LAX AD AP CLSD TO NON SKED GA ACFT  -> GA only, drop
+      HNL AD AP CLSD TO V-22 VTOL         -> one aircraft type, drop
+    """
+    text = (reason or "").upper()
+
+    # Recurring daily closure, however it is phrased.
+    if "DLY" in text.split(" "):
+        return False
+
+    index = text.find("CLSD")
+    if index < 0:
+        # No closure keyword at all; keep it rather than silently dropping
+        # something the FAA chose to list as a closure.
+        return True
+
+    rest = text[index + len("CLSD"):].strip()
+    return rest.split(" ")[0] != "TO"
+
 def load_entries(filter_airports):
     resp = http.get(API_URL, ttl_seconds = 60)
     if resp.status_code != 200:
@@ -119,11 +156,13 @@ def load_entries(filter_airports):
     ground_stops = []
     delays = []
 
-    # Closures — skip GA aircraft restrictions
+    # Closures — only unexpected, whole-airport ones. The old check skipped GA
+    # restrictions by name, which is one case of the broader "CLSD TO <x>" form
+    # and missed others such as "CLSD TO V-22 VTOL".
     for node in xp.query_all_nodes("/AIRPORT_STATUS_INFORMATION/Delay_type/Airport_Closure_List/Airport"):
         airport = node.query("/ARPT")
         reason = node.query("/Reason")
-        if "GA ACFT" in reason.upper():
+        if not is_reportable_closure(reason):
             continue
         if filter_airports and airport.upper() not in filter_airports:
             continue
