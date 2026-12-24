@@ -797,9 +797,19 @@ def resolve_route(conn, pass_row):
     # lead time, and because the display looks back over a window rather than at
     # an instant, resolving a poll or two after the aircraft arrives is still in
     # time for it to be rendered.
-    lookup_nm = (DISPLAY_MI / STATUTE_MI_PER_NM) * OPENSKY_LOOKUP_MARGIN
+    display_nm = DISPLAY_MI / STATUTE_MI_PER_NM
+    lookup_nm = display_nm * OPENSKY_LOOKUP_MARGIN
     min_dst = pass_row["min_dst"]
     worth_lookup = min_dst is not None and min_dst <= lookup_nm
+
+    # An aircraft announced as inbound is on screen, so it needs a route even
+    # though it is still miles away - at jet speeds a 90-second warning means
+    # six to eight miles out, far outside the ring gate. Gating on the same
+    # prediction the display uses keeps lookups aligned with what is shown,
+    # rather than widening the radius and paying for aircraft merely passing by.
+    if not worth_lookup:
+        eta = eta_to_ring(conn, pass_id, display_nm)
+        worth_lookup = eta is not None and eta <= INBOUND_LEAD_SEC
 
     cached = conn.execute(
         "SELECT * FROM routes WHERE callsign=?", (callsign,)
@@ -933,9 +943,13 @@ def poll_once(conn):
     # is not knowable early: an arrival looks level until it starts down. The
     # external lookup is cached by callsign, so repeating this costs nothing but
     # a re-read of the aircraft's own track.
+    # A wider candidate set than the display needs, because an aircraft still
+    # inbound is far down a list ordered by distance yet is about to be on
+    # screen. resolve_route applies the real gate, so widening this costs
+    # nothing but a few local queries.
     rows = conn.execute(
         "SELECT * FROM passes WHERE last_seen >= ?"
-        " ORDER BY min_dst ASC LIMIT 5", (now - POLL_SEC * 2,)
+        " ORDER BY min_dst ASC LIMIT 15", (now - POLL_SEC * 2,)
     ).fetchall()
     for row in rows:
         resolve_route(conn, row)
@@ -1031,6 +1045,35 @@ def current_overhead(conn):
     if not row:
         return None
     return describe_pass(conn, row, now)
+
+
+def eta_to_ring(conn, pass_id, ring_nm):
+    """Seconds until this aircraft reaches ring_nm, or None if not closing.
+
+    Derived from consecutive sightings rather than ground speed, since what
+    matters is how fast the gap is shrinking - an aircraft crossing at a tangent
+    is fast but never arrives.
+    """
+    recent = conn.execute(
+        "SELECT dst, seen_at FROM sightings WHERE pass_id=? AND dst IS NOT NULL"
+        " ORDER BY seen_at DESC LIMIT 2", (pass_id,)
+    ).fetchall()
+    if len(recent) < 2:
+        return None
+
+    latest, previous = recent[0], recent[1]
+    elapsed = latest["seen_at"] - previous["seen_at"]
+    if elapsed <= 0:
+        return None
+
+    closing = (previous["dst"] - latest["dst"]) / elapsed
+    if closing <= 0:
+        return None
+
+    gap = latest["dst"] - ring_nm
+    if gap <= 0:
+        return 0
+    return gap / closing
 
 
 def inbound_passes(conn, within_nm, lead_sec, now, exclude_ids):
