@@ -1,0 +1,4 @@
+flightlog.db
+flightlog.db-wal
+flightlog.db-shm
+__pycache__/

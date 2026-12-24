@@ -1,0 +1,14 @@
+---
+id: flightlog-overhead
+name: Overhead Live
+summary: Planes just overhead
+desc: Shows aircraft that passed within a few miles in the last minute, with airline, flight number, origin, destination, type, altitude and speed. Uses free community ADS-B feeds (adsb.lol, adsb.fi) with routes from the flightlog sidecar, which corrects them against each aircraft's observed climb or descent. No API key required; set the Flightlog URL for corrected routes, or leave it blank to query the public feeds directly.
+author: bwhite1772
+fileName: flightlog_overhead.star
+packageName: flightlog_overhead
+recommendedInterval: 5
+category: transportation
+tags:
+  - flights
+  - aviation
+  - real-time

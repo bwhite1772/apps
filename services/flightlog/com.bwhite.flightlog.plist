@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.bwhite.flightlog</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/python3</string>
+        <string>/Users/bwhite/repos/apps/services/flightlog/flightlog.py</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>FLIGHTLOG_LAT</key>
+        <string>33.733695</string>
+        <key>FLIGHTLOG_LON</key>
+        <string>-84.342482</string>
+        <key>FLIGHTLOG_RADIUS_NM</key>
+        <string>27</string>
+        <key>FLIGHTLOG_DISPLAY_MI</key>
+        <string>2</string>
+        <key>FLIGHTLOG_DISPLAY_WINDOW_SEC</key>
+        <string>60</string>
+        <key>FLIGHTLOG_POLL_SEC</key>
+        <string>15</string>
+        <key>FLIGHTLOG_PORT</key>
+        <string>8470</string>
+        <key>FLIGHTLOG_HOME_ICAO</key>
+        <string>KATL</string>
+        <key>FLIGHTLOG_HOME_IATA</key>
+        <string>ATL</string>
+        <!-- Fill these in after registering at opensky-network.org to get
+             observed routes instead of scheduled ones. Leaving them empty is
+             supported: flightlog falls back to adsbdb plus local correction. -->
+        <key>OPENSKY_CLIENT_ID</key>
+        <string></string>
+        <key>OPENSKY_CLIENT_SECRET</key>
+        <string></string>
+    </dict>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/bwhite/repos/apps/services/flightlog</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/tmp/flightlog.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/flightlog.err</string>
+</dict>
+</plist>
