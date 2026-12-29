@@ -16,6 +16,7 @@ Standard library only, so it runs under any python3.9+ with no install step.
 
 Endpoints:
     GET /overhead  - nearest airborne aircraft right now, route-enriched
+    GET /top       - top routes, airlines and types overhead in recent hours
     GET /stats     - counts and leaderboards over the logged history
     GET /health    - poller liveness
 
@@ -1396,6 +1397,62 @@ def recent_overhead(conn, within_mi, window_sec, lead_sec=INBOUND_LEAD_SEC):
     }
 
 
+def top_overhead(conn, within_mi, since_hours, limit):
+    """Leaderboards over passes within within_mi in the last since_hours.
+
+    Unlike /stats this leaves out the wide ring, so it matches what the display
+    has actually shown. Ties are broken by name to keep the order steady.
+    """
+    within_nm = within_mi / STATUTE_MI_PER_NM
+    cutoff = int(time.time() - since_hours * 3600)
+
+    # A route with an unknown end is not a route worth ranking.
+    routes = conn.execute(
+        "SELECT origin, destination, COUNT(*) AS count FROM passes"
+        " WHERE last_seen >= ? AND min_dst <= ? AND origin != '' AND destination != ''"
+        " GROUP BY origin, destination"
+        " ORDER BY count DESC, origin, destination LIMIT ?", (cutoff, within_nm, limit)
+    ).fetchall()
+    types = conn.execute(
+        "SELECT type, COUNT(*) AS count FROM passes"
+        " WHERE last_seen >= ? AND min_dst <= ? AND type != ''"
+        " GROUP BY type ORDER BY count DESC, type LIMIT ?", (cutoff, within_nm, limit)
+    ).fetchall()
+
+    # Counted under the brand shown on the display, so Endeavor adds to Delta.
+    airlines = {}
+    iata_codes = {}
+    for row in conn.execute(
+            "SELECT p.callsign, p.airline, p.phase, r.brand_icao, COUNT(*) AS count"
+            " FROM passes p LEFT JOIN routes r ON r.callsign = p.callsign"
+            " WHERE p.last_seen >= ? AND p.min_dst <= ?"
+            " GROUP BY 1, 2, 3, 4", (cutoff, within_nm)):
+        callsign, iata = display_identity(
+            (row["callsign"] or "").strip(), row["airline"] or "",
+            row["phase"], row["brand_icao"] or "")
+        key = airline_key(callsign)
+        if key:
+            airlines[key] = airlines.get(key, 0) + row["count"]
+            if iata:
+                seen = iata_codes.setdefault(key, {})
+                seen[iata] = seen.get(iata, 0) + row["count"]
+    ranked = sorted(airlines.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+
+    return {
+        "routes": [dict(r) for r in routes],
+        # The IATA code is what logos are filed under. Sources occasionally
+        # disagree on it, so take the one reported most often.
+        "airlines": [{
+            "icao": k,
+            "iata": max(iata_codes[k], key=iata_codes[k].get) if k in iata_codes else "",
+            "count": n,
+        } for k, n in ranked],
+        "types": [dict(r) for r in types],
+        "within_mi": within_mi,
+        "since_hours": since_hours,
+    }
+
+
 def stats(conn):
     now = int(time.time())
     day = now - 86400
@@ -1457,6 +1514,12 @@ class Handler(BaseHTTPRequestHandler):
                 window = int(q.get("since_sec", [DISPLAY_WINDOW_SEC])[0])
                 lead = int(q.get("lead_sec", [INBOUND_LEAD_SEC])[0])
                 self._send(recent_overhead(conn, within, window, lead))
+            elif path == "/top":
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                within = float(q.get("within_mi", [DISPLAY_MI])[0])
+                hours = float(q.get("since_hours", [6])[0])
+                limit = int(q.get("limit", [4])[0])
+                self._send(top_overhead(conn, within, hours, limit))
             elif path == "/stats":
                 self._send(stats(conn))
             elif path in ("/health", "/"):

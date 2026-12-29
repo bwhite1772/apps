@@ -206,6 +206,7 @@ sets `KeepAlive`. If flightlog will be down for a while, clear the app's
 curl localhost:8470/health
 curl "localhost:8470/recent?within_mi=2&since_sec=60"
 curl localhost:8470/overhead
+curl "localhost:8470/top?within_mi=2&since_hours=6&limit=4"
 curl localhost:8470/stats
 ```
 
@@ -270,6 +271,10 @@ Only passes inside the request's `within_mi` count, and "today" starts at
 midnight in `FLIGHTLOG_TZ`. Airlines are counted under the brand shown on the
 display, so Endeavor counts as Delta. Inbound flights are numbered as if they
 will arrive. Facts read only the local log and cost no FR24 credits.
+
+`/top` is what the Overhead Stats app uses: the top routes, airlines and
+aircraft types among passes that came within `within_mi` during the last
+`since_hours` (default 6).
 
 `/stats` exposes the history the log accumulates — passes today/week/total,
 distinct airframes, closest approach, top types and airlines, and one-off

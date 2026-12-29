@@ -1,0 +1,14 @@
+---
+id: flightlog-stats
+name: Overhead Stats
+summary: Top flights overhead
+desc: Shows the top four routes, airlines and aircraft types that have passed overhead, counted over the last few hours (6 by default). Requires a running flightlog sidecar.
+author: bwhite1772
+fileName: flightlog_stats.star
+packageName: flightlog_stats
+recommendedInterval: 15
+category: transportation
+tags:
+  - flights
+  - aviation
+  - statistics
