@@ -23,7 +23,6 @@ ROW_HEIGHT = 6
 # holds still so it can be read.
 FRAME_MS = 50
 INTRO_FRAMES = 32
-HOLD_FRAMES = 60
 CHAR_WIDTH = 4
 TOW_ROPE = 3
 
@@ -39,6 +38,7 @@ PLANE = [
 
 DEFAULT_DISPLAY_MI = "2"
 DEFAULT_HOURS = "6"
+DEFAULT_HOLD_SEC = "5"
 
 # The same logos the flightlog_overhead app uses, keyed by IATA code. Any other
 # airline's is fetched.
@@ -92,6 +92,7 @@ def main(config):
     sidecar_url = (config.get("sidecar_url") or "").strip().rstrip("/")
     display_mi = (config.get("display_mi") or DEFAULT_DISPLAY_MI).strip()
     hours = config.get("hours") or DEFAULT_HOURS
+    hold_frames = int(config.get("hold_sec") or DEFAULT_HOLD_SEC) * 1000 // FRAME_MS
     if not sidecar_url:
         return message_screen("Set the", "Flightlog URL")
 
@@ -113,11 +114,11 @@ def main(config):
 
     frames = []
     if routes:
-        frames += screen("TOP ROUTES %sH" % hours, "#00CCFF", bar_rows(routes, "#003A4D"))
+        frames += screen("TOP ROUTES %sH" % hours, "#00CCFF", bar_rows(routes, "#003A4D"), hold_frames)
     if data["airlines"]:
-        frames += screen("TOP AIRLINES %sH" % hours, "#FFAA00", logo_columns(data["airlines"]))
+        frames += screen("TOP AIRLINES %sH" % hours, "#FFAA00", logo_columns(data["airlines"]), hold_frames)
     if types:
-        frames += screen("TOP AIRCRAFT %sH" % hours, "#00FF88", bar_rows(types, "#004D29"))
+        frames += screen("TOP AIRCRAFT %sH" % hours, "#00FF88", bar_rows(types, "#004D29"), hold_frames)
     if not frames:
         return []
 
@@ -127,7 +128,7 @@ def main(config):
         child = render.Animation(children = frames),
     )
 
-def screen(title, color, bodies):
+def screen(title, color, bodies, hold_frames):
     """The frames for one screen, given what goes below the title in each."""
     title_width = len(title) * CHAR_WIDTH
     title_x = (ROW_WIDTH - title_width) // 2
@@ -165,7 +166,7 @@ def screen(title, color, bodies):
                 bodies[i],
             ],
         ))
-    return frames + [frames[-1]] * HOLD_FRAMES
+    return frames + [frames[-1]] * hold_frames
 
 def bar_rows(rows, bar_color):
     """Labels and counts over bars that grow to their share of the leader."""
@@ -291,6 +292,17 @@ def get_schema():
                 options = [
                     schema.Option(display = "Last %s hours" % h, value = h)
                     for h in ["3", "6", "12", "24"]
+                ],
+            ),
+            schema.Dropdown(
+                id = "hold_sec",
+                name = "Seconds per screen",
+                desc = "How long each screen stays still to be read (default: 5)",
+                icon = "stopwatch",
+                default = DEFAULT_HOLD_SEC,
+                options = [
+                    schema.Option(display = "%s seconds" % n, value = n)
+                    for n in ["3", "5", "7", "10"]
                 ],
             ),
         ],
