@@ -8,6 +8,7 @@ load("images/UA.png", LOGO_UA = "file")
 load("images/WN.png", LOGO_WN = "file")
 load("render.star", "render")
 load("schema.star", "schema")
+load("time.star", "time")
 
 # Leaderboards from the flightlog sidecar (services/flightlog in this repo),
 # the companion to the flightlog_overhead app.
@@ -39,6 +40,12 @@ PLANE = [
 DEFAULT_DISPLAY_MI = "2"
 DEFAULT_HOURS = "6"
 DEFAULT_HOLD_SEC = "5"
+DEFAULT_SHOW_EVERY = "0"
+
+# Tronbyt skips an app that draws nothing, so showing it every so often means
+# drawing only in the first few minutes of each period. This has to outlast one
+# trip around the rotation, or the app may never get its turn.
+SHOW_FOR_MIN = 2
 
 # The same logos the flightlog_overhead app uses, keyed by IATA code. Any other
 # airline's is fetched.
@@ -95,6 +102,10 @@ def main(config):
     hold_frames = int(config.get("hold_sec") or DEFAULT_HOLD_SEC) * 1000 // FRAME_MS
     if not sidecar_url:
         return message_screen("Set the", "Flightlog URL")
+
+    show_every = int(config.get("show_every") or DEFAULT_SHOW_EVERY)
+    if show_every and time.now().unix // 60 % show_every >= SHOW_FOR_MIN:
+        return []
 
     url = "%s/top?within_mi=%s&since_hours=%s&limit=%d" % (sidecar_url, display_mi, hours, ROWS)
     rep = http.get(url, ttl_seconds = STATS_TTL)
@@ -303,6 +314,19 @@ def get_schema():
                 options = [
                     schema.Option(display = "%s seconds" % n, value = n)
                     for n in ["3", "5", "7", "10"]
+                ],
+            ),
+            schema.Dropdown(
+                id = "show_every",
+                name = "Show every",
+                desc = "How often to appear, for about 2 minutes each time. Set the app's refresh interval to 0 to use this.",
+                icon = "hourglass",
+                default = DEFAULT_SHOW_EVERY,
+                options = [
+                    schema.Option(display = "Every rotation", value = "0"),
+                    schema.Option(display = "15 minutes", value = "15"),
+                    schema.Option(display = "30 minutes", value = "30"),
+                    schema.Option(display = "60 minutes", value = "60"),
                 ],
             ),
         ],
