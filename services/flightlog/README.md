@@ -209,7 +209,8 @@ curl localhost:8470/stats
 ```
 
 `/recent` is what the display uses: every aircraft that came within `within_mi`
-during the last `since_sec`, closest first. It keys on **closest approach inside
+during the last `since_sec`, closest first, then any due to arrive within
+`lead_sec` (default 90, 0 for none). It keys on **closest approach inside
 the window**, not current position — an aircraft that passed directly overhead
 40 seconds ago is exactly what this is for, even though it is now miles away.
 

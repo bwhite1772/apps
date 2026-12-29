@@ -1194,7 +1194,7 @@ def inbound_passes(conn, within_nm, lead_sec, now, exclude_ids):
     return flights
 
 
-def recent_overhead(conn, within_mi, window_sec):
+def recent_overhead(conn, within_mi, window_sec, lead_sec=INBOUND_LEAD_SEC):
     """Every aircraft that came within within_mi during the last window_sec.
 
     Keyed on closest approach inside the window rather than current position: an
@@ -1229,7 +1229,7 @@ def recent_overhead(conn, within_mi, window_sec):
 
     # Aircraft on their way in, so the display can name one before it arrives
     # rather than only after it has gone.
-    flights.extend(inbound_passes(conn, within_nm, INBOUND_LEAD_SEC, now, seen_ids))
+    flights.extend(inbound_passes(conn, within_nm, lead_sec, now, seen_ids))
 
     # Those already overhead first, then the soonest to arrive.
     flights.sort(key=lambda f: (f["inbound"], f["eta_sec"] or 0, f["dst_nm"] or 0))
@@ -1301,7 +1301,8 @@ class Handler(BaseHTTPRequestHandler):
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 within = float(q.get("within_mi", [DISPLAY_MI])[0])
                 window = int(q.get("since_sec", [DISPLAY_WINDOW_SEC])[0])
-                self._send(recent_overhead(conn, within, window))
+                lead = int(q.get("lead_sec", [INBOUND_LEAD_SEC])[0])
+                self._send(recent_overhead(conn, within, window, lead))
             elif path == "/stats":
                 self._send(stats(conn))
             elif path in ("/health", "/"):
