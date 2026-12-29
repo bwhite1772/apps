@@ -29,7 +29,7 @@ caches the far end so each callsign is looked up once rather than every render.
 
 ## What it does
 
-- Polls a free, keyless ADS-B feed (adsb.lol, falling back to adsb.fi)
+- Polls a free, keyless ADS-B feed ([adsb.fi](https://adsb.fi/), falling back to adsb.lol)
 - Logs every airborne sighting to SQLite
 - Groups sightings into **passes** — one airframe crossing the local airspace
 - Infers each pass's phase (`arriving` / `departing` / `overflight` / `local`)

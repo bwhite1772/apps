@@ -23,6 +23,7 @@ Configuration is entirely by environment variable; see CONFIG below.
 """
 
 import json
+import math
 import os
 import socket
 import sqlite3
@@ -98,7 +99,11 @@ HOME_IATA = os.environ.get("FLIGHTLOG_HOME_IATA", "ATL").upper()
 # 8 for a flight-positions/full record.
 FR24_TOKEN = os.environ.get("FR24_TOKEN", "")
 FR24_BASE = "https://fr24api.flightradar24.com/api"
-FR24_DAILY_MAX = int(os.environ.get("FR24_DAILY_MAX", "600"))
+# One credit each. 900 x 31 days = 27,900, inside the Explorer plan's 30,000.
+FR24_DAILY_MAX = int(os.environ.get("FR24_DAILY_MAX", "900"))
+
+# Explorer allows 10 queries a minute; stay one under it.
+FR24_PER_MINUTE = int(os.environ.get("FR24_PER_MINUTE", "9"))
 
 # How far back to look for the flight. Long enough to cover a transatlantic leg
 # still in the air, short enough that yesterday's use of the same flight number
@@ -115,10 +120,6 @@ OPENSKY_SECRET = os.environ.get("OPENSKY_CLIENT_SECRET", "")
 OPENSKY_DAILY_MAX = int(os.environ.get("OPENSKY_DAILY_MAX", "2000"))
 OPENSKY_LOOKUP_MARGIN = 1.5
 
-# How long before asking OpenSky about the same callsign again. A route does not
-# change within a day, so a miss is worth retrying only occasionally.
-OPENSKY_RETRY_SEC = int(os.environ.get("OPENSKY_RETRY_SEC", "21600"))
-
 # Aircraft below this are on the ground or still on the roll. At a hub roughly
 # half of everything in range is taxiing and is not "overhead".
 MIN_ALT_FT = 500
@@ -129,9 +130,11 @@ PASS_GAP_SEC = 1800
 # Sightings are the bulky table; keep a rolling window.
 RETAIN_SIGHTING_DAYS = int(os.environ.get("FLIGHTLOG_RETAIN_DAYS", "30"))
 
+# Tried in order. adsb.fi allows 1 request/second; adsb.lol reportedly allows only
+# 500 a day without a key, which 30s polling uses up in about four hours.
 ADSB_FEEDS = [
+    ("https://opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/{nm}", "ac"),
     ("https://api.adsb.lol/v2/lat/{lat}/lon/{lon}/dist/{nm}", "ac"),
-    ("https://opendata.adsb.fi/api/v2/lat/{lat}/lon/{lon}/dist/{nm}", "aircraft"),
 ]
 ADSBDB_BASE = "https://api.adsbdb.com/v0"
 OPENSKY_TOKEN_URL = "https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token"
@@ -522,9 +525,9 @@ def fetch_positions():
             if exc.code == 429:
                 FEED_BLOCKED_UNTIL[url_tmpl] = now + FEED_BACKOFF_SEC
                 log("feed rate limited, backing off %dm: %s"
-                    % (FEED_BACKOFF_SEC // 60, url.split("/v2")[0]))
+                    % (FEED_BACKOFF_SEC // 60, url.split("/lat/")[0]))
             else:
-                log("feed failed HTTP %d: %s" % (exc.code, url.split("/v2")[0]))
+                log("feed failed HTTP %d: %s" % (exc.code, url.split("/lat/")[0]))
         except (urllib.error.URLError, ValueError, OSError) as exc:
             log("feed failed: %s" % exc)
     return []
@@ -563,9 +566,12 @@ def record_poll(conn, aircraft, now):
                 "min_dst=MIN(COALESCE(min_dst,9999), COALESCE(?,9999)), "
                 "min_alt=MIN(COALESCE(min_alt,99999), ?), "
                 "max_alt=MAX(COALESCE(max_alt,0), ?), "
-                "callsign=COALESCE(NULLIF(?,''), callsign) "
+                "callsign=COALESCE(NULLIF(?,''), callsign), "
+                "reg=COALESCE(NULLIF(reg,''), ?), "
+                "type=COALESCE(NULLIF(type,''), ?) "
                 "WHERE id=?",
-                (now, dst, alt, alt, callsign, pass_id),
+                (now, dst, alt, alt, callsign, ac.get("r") or "",
+                 ac.get("t") or "", pass_id),
             )
         else:
             cur = conn.execute(
@@ -653,6 +659,8 @@ class FR24:
         self._day = None
         self._used = 0
         self._blocked_until = 0
+        self._busy_until = 0
+        self._recent = []
         self.credits_remaining = None
 
     @property
@@ -664,6 +672,15 @@ class FR24:
         if today != self._day:
             self._day, self._used = today, 0
         return self._used, FR24_DAILY_MAX
+
+    def busy(self):
+        """True when a lookup should simply wait for a later poll."""
+        now = time.time()
+        used, cap = self.budget()
+        if not self.enabled or used >= cap or now < self._blocked_until:
+            return False  # not coming back soon, so use the free sources
+        self._recent = [t for t in self._recent if now - t < 60]
+        return now < self._busy_until or len(self._recent) >= FR24_PER_MINUTE
 
     def route_for(self, callsign):
         """Returns a route dict for callsign, or None.
@@ -687,6 +704,7 @@ class FR24:
         to = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
         url = ("%s/flight-summary/light?callsigns=%s"
                "&flight_datetime_from=%s&flight_datetime_to=%s"
+               "&sort=desc&limit=1"  # every leg returned is billed
                % (FR24_BASE, urllib.parse.quote(callsign), frm, to))
 
         req = urllib.request.Request(url)
@@ -696,6 +714,7 @@ class FR24:
         req.add_header("User-Agent", USER_AGENT)
 
         self._used += 1
+        self._recent.append(now)
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
                 remaining = resp.headers.get("x-fr24-credits-remaining")
@@ -709,8 +728,10 @@ class FR24:
                 self._blocked_until = time.time() + 6 * 3600
                 log("fr24 auth failed (HTTP %d), pausing 6h" % exc.code)
             elif exc.code == 429:
-                self._blocked_until = time.time() + 3600
-                log("fr24 rate limited, pausing 1h")
+                retry_after = exc.headers.get("Retry-After") or ""
+                wait = max(int(retry_after) if retry_after.isdigit() else 0, 60)
+                self._busy_until = time.time() + wait
+                log("fr24 rate limited, pausing %ds" % wait)
             else:
                 log("fr24 lookup failed: HTTP %d" % exc.code)
             return None
@@ -820,6 +841,7 @@ def resolve_route(conn, pass_row):
         eta = eta_to_ring(conn, pass_id, display_nm)
         worth_lookup = eta is not None and eta <= INBOUND_LEAD_SEC * LOOKUP_LEAD_FACTOR
 
+    previous = None
     cached = conn.execute(
         "SELECT * FROM routes WHERE callsign=?", (callsign,)
     ).fetchone() if callsign else None
@@ -829,43 +851,55 @@ def resolve_route(conn, pass_row):
         # but retried eventually in case the upstream database learns it later.
         stale_miss = (cached["source"] == "none" and
                       int(time.time()) - (cached["updated_at"] or 0) > 6 * 3600)
-        # An entry built from the free database while the aircraft was still far
-        # out must not block the better lookup now that it is close enough to
-        # earn one - but ask OpenSky about a given callsign at most once every
-        # few hours. Retrying on every poll is what exhausted the quota.
-        #
-        # An FR24 answer is final. Without this an aircraft already resolved by
-        # FR24 is re-queried on every poll for as long as it stays in range,
-        # spending a credit each time for an answer we already hold.
-        source_so_far = (cached["source"] or "")
-        already_best = source_so_far.startswith(("fr24", "opensky"))
-        tried = cached["opensky_tried_at"] if "opensky_tried_at" in cached.keys() else None
-        recently_tried = tried is not None and (int(time.time()) - tried) < OPENSKY_RETRY_SEC
-        upgradable = worth_lookup and not already_best and not recently_tried
-        if stale_miss or upgradable:
+        # Ask once per pass. The next time a callsign turns up it is a different
+        # flight, perhaps on another leg, so an earlier answer does not count,
+        # whichever source it came from. Asking no more than once is what keeps
+        # an aircraft from spending a credit on every poll while in range.
+        first_seen = pass_row["first_seen"]
+        asked = ((cached["opensky_tried_at"] or 0) >= first_seen or
+                 ((cached["source"] or "").startswith("fr24") and
+                  (cached["updated_at"] or 0) >= first_seen))
+        ask_again = worth_lookup and not asked
+        # Keep FR24's last answer in hand in case it cannot be reached.
+        if ask_again and (cached["source"] or "").startswith("fr24"):
+            previous = cached
+        if stale_miss or ask_again:
             cached = None
 
     if cached:
         origin, dest, airline = cached["origin"], cached["destination"], cached["airline"]
         source = cached["source"]
     else:
-        tried_at = None
+        # Wait for a free slot rather than settling for a worse source.
+        if worth_lookup and FR24.busy():
+            return "", "", ""
+
+        tried_at = int(time.time()) if worth_lookup else None
         osky = None
         brand = ""
 
         # Paid, authoritative, and one credit - try it first and skip the free
         # sources entirely when it answers.
         fr = FR24.route_for(callsign) if worth_lookup else None
+        if worth_lookup and not fr and FR24.busy():
+            return "", "", ""  # just rate limited; try this one again shortly
         if fr and (fr["origin"] or fr["destination"]):
             origin = fr["origin"]
             dest = fr["destination"]
             airline = fr["airline_iata"]
             brand = fr["brand_icao"]
             source = "fr24"
+            if fr["type"]:
+                with conn:
+                    conn.execute("UPDATE passes SET type=? WHERE id=? AND"
+                                 " COALESCE(type,'')=''", (fr["type"], pass_id))
+        elif previous:
+            origin, dest = previous["origin"], previous["destination"]
+            airline, brand = previous["airline"], previous["brand_icao"] or ""
+            source = previous["source"]
 
         if source == "none" and worth_lookup:
             osky = OPENSKY.route_for(pass_row["hex"], pass_row["last_seen"])
-            tried_at = int(time.time())
         if osky and (osky[0] or osky[1]):
             origin = icao_to_iata_airport(osky[0])
             dest = icao_to_iata_airport(osky[1])
@@ -1071,16 +1105,36 @@ def current_overhead(conn):
     return describe_pass(conn, row, now)
 
 
+def closest_approach_nm(previous, latest):
+    """How near home a straight-line course will pass, or None if unknown."""
+    points = []
+    for s in (previous, latest):
+        if s["lat"] is None or s["lon"] is None:
+            return None
+        points.append(((s["lon"] - HOME_LON) * 60 * math.cos(math.radians(HOME_LAT)),
+                       (s["lat"] - HOME_LAT) * 60))
+    (x0, y0), (x1, y1) = points
+    dx, dy = x1 - x0, y1 - y0
+    moved = math.hypot(dx, dy)
+    if moved == 0:
+        return None
+    return abs(x1 * dy - y1 * dx) / moved
+
+
 def eta_to_ring(conn, pass_id, ring_nm):
-    """Seconds until this aircraft reaches ring_nm, or None if not closing.
+    """Seconds until this aircraft reaches ring_nm, or None if it will not.
+
+    Being closer than last time is not enough. Much of the traffic into ATL is
+    closing on the house without ever coming overhead, and each of those would
+    cost a lookup. One that turns towards us later is caught by the ring gate.
 
     Derived from consecutive sightings rather than ground speed, since what
     matters is how fast the gap is shrinking - an aircraft crossing at a tangent
     is fast but never arrives.
     """
     recent = conn.execute(
-        "SELECT dst, seen_at FROM sightings WHERE pass_id=? AND dst IS NOT NULL"
-        " ORDER BY seen_at DESC LIMIT 2", (pass_id,)
+        "SELECT dst, lat, lon, seen_at FROM sightings WHERE pass_id=?"
+        " AND dst IS NOT NULL ORDER BY seen_at DESC LIMIT 2", (pass_id,)
     ).fetchall()
     if len(recent) < 2:
         return None
@@ -1097,6 +1151,9 @@ def eta_to_ring(conn, pass_id, ring_nm):
     gap = latest["dst"] - ring_nm
     if gap <= 0:
         return 0
+    nearest = closest_approach_nm(previous, latest)
+    if nearest is not None and nearest > ring_nm * OPENSKY_LOOKUP_MARGIN:
+        return None
     return gap / closing
 
 
@@ -1125,27 +1182,8 @@ def inbound_passes(conn, within_nm, lead_sec, now, exclude_ids):
             continue
         if not route_was_attempted(row):
             continue
-        recent = conn.execute(
-            "SELECT dst, seen_at FROM sightings WHERE pass_id=? AND dst IS NOT NULL"
-            " ORDER BY seen_at DESC LIMIT 2", (row["id"],)
-        ).fetchall()
-        if len(recent) < 2:
-            continue
-
-        latest, previous = recent[0], recent[1]
-        elapsed = latest["seen_at"] - previous["seen_at"]
-        if elapsed <= 0:
-            continue
-
-        closing_nm_per_sec = (previous["dst"] - latest["dst"]) / elapsed
-        if closing_nm_per_sec <= 0:
-            continue
-
-        gap = latest["dst"] - within_nm
-        if gap <= 0:
-            continue
-        eta = gap / closing_nm_per_sec
-        if eta > lead_sec:
+        eta = eta_to_ring(conn, row["id"], within_nm)
+        if not eta or eta > lead_sec:
             continue
 
         item = describe_pass(conn, row, now)
