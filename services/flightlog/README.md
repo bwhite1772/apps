@@ -100,6 +100,7 @@ Configure entirely by environment variable:
 | `FLIGHTLOG_DB` | `./flightlog.db` | SQLite path |
 | `FLIGHTLOG_POLL_SEC` | `30` | Feed poll interval |
 | `FLIGHTLOG_HOME_ICAO` / `_IATA` | `KATL` / `ATL` | Airport used for route correction |
+| `FLIGHTLOG_TZ` | `America/New_York` | Time zone whose midnight starts "today" for facts |
 | `FLIGHTLOG_RETAIN_DAYS` | `30` | Sighting retention window |
 | `OPENSKY_CLIENT_ID` / `_SECRET` | unset | Optional; enables observed routes |
 | `FLIGHTLOG_HOME_MAINLINE_ICAO` / `_IATA` | `DAL` / `DL` | Mainline that owns the home airport, for ambiguous regionals |
@@ -252,6 +253,23 @@ route reading `adsbdb` alone has an unverified far end. A real example: adsbdb
 reported `EDV4686` as `LGA>CHS` when the aircraft had in fact flown `BQK>ATL`.
 Observing the descent corrects the destination to ATL, but nothing visible from
 Atlanta can refute an origin 230 miles away — only OpenSky fixes that half.
+
+### Facts
+
+Each flight in `/recent` carries a short `fact` for the display's bottom line.
+The first that applies wins:
+
+1. `1st B789 logged` / `1st B789 in 5d` - a type never logged overhead, or not
+   for at least 3 days
+2. `2nd visit today` - the same airframe back again
+3. `100th DL today` - every 25th flight by one airline
+4. `4th from DFW` or `2nd UA today` - today's count for the origin or the
+   airline, whichever is lower
+
+Only passes inside the request's `within_mi` count, and "today" starts at
+midnight in `FLIGHTLOG_TZ`. Airlines are counted under the brand shown on the
+display, so Endeavor counts as Delta. Inbound flights are numbered as if they
+will arrive. Facts read only the local log and cost no FR24 credits.
 
 `/stats` exposes the history the log accumulates — passes today/week/total,
 distinct airframes, closest approach, top types and airlines, and one-off

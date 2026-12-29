@@ -32,7 +32,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from zoneinfo import ZoneInfo
 
 # --------------------------------------------------------------------------
 # Config
@@ -85,6 +87,16 @@ FEED_BACKOFF_SEC = 900
 # a schedule database claims.
 HOME_ICAO = os.environ.get("FLIGHTLOG_HOME_ICAO", "KATL").upper()
 HOME_IATA = os.environ.get("FLIGHTLOG_HOME_IATA", "ATL").upper()
+
+# Decides when "today" starts for the facts shown alongside a flight. The host
+# runs in UTC, which would reset the counts in the middle of the evening.
+HOME_TZ = ZoneInfo(os.environ.get("FLIGHTLOG_TZ", "America/New_York"))
+
+# An aircraft type is worth announcing again after this many days without one.
+RARE_TYPE_DAYS = 3
+
+# Every this many flights by one airline in a day is worth announcing.
+AIRLINE_MILESTONE = 25
 
 # Flightradar24, when a token is configured, is the authoritative route source.
 # The free databases are kept as fallbacks so an exhausted budget or an outage
@@ -283,6 +295,7 @@ CREATE TABLE IF NOT EXISTS passes (
 );
 CREATE INDEX IF NOT EXISTS idx_pass_hex  ON passes(hex, last_seen);
 CREATE INDEX IF NOT EXISTS idx_pass_seen ON passes(last_seen);
+CREATE INDEX IF NOT EXISTS idx_pass_type ON passes(type, last_seen);
 
 -- Route lookups are expensive and rate-limited, so they are cached by callsign
 -- and reused across every future pass that shares it.
@@ -1034,6 +1047,18 @@ def route_was_attempted(row):
     return bool(row["route_src"])
 
 
+def display_identity(raw_callsign, raw_airline, phase, brand_icao):
+    """The (callsign, airline) a flight is shown as.
+
+    FR24 reports the brand a flight was sold under, so when we have it there is
+    nothing to infer. The heuristic mapping only covers the gap when the route
+    came from a free source.
+    """
+    if brand_icao and raw_callsign[3:]:
+        return brand_icao + raw_callsign[3:], raw_airline
+    return mainline_identity(raw_callsign, raw_airline, phase)
+
+
 def describe_pass(conn, row, now, closest_nm=None):
     """Shape one pass plus its most recent sighting for the API."""
     latest = conn.execute(
@@ -1051,20 +1076,13 @@ def describe_pass(conn, row, now, closest_nm=None):
     raw_callsign = (row["callsign"] or "").strip()
     raw_airline = row["airline"] or ""
 
-    # FR24 reports the brand a flight was sold under, so when we have it there
-    # is nothing to infer. The heuristic mapping only covers the gap when the
-    # route came from a free source.
     brand = conn.execute(
         "SELECT brand_icao FROM routes WHERE callsign=?", (raw_callsign,)
     ).fetchone() if raw_callsign else None
     brand_icao = (brand["brand_icao"] if brand else None) or ""
 
-    if brand_icao and raw_callsign[3:]:
-        display_callsign = brand_icao + raw_callsign[3:]
-        display_airline = raw_airline
-    else:
-        display_callsign, display_airline = mainline_identity(
-            raw_callsign, raw_airline, row["phase"])
+    display_callsign, display_airline = display_identity(
+        raw_callsign, raw_airline, row["phase"], brand_icao)
 
     return {
         "callsign": display_callsign,
@@ -1190,8 +1208,141 @@ def inbound_passes(conn, within_nm, lead_sec, now, exclude_ids):
         if item:
             item["inbound"] = True
             item["eta_sec"] = int(eta)
-            flights.append(item)
+            flights.append((row["id"], item))
     return flights
+
+
+# --------------------------------------------------------------------------
+# Facts - "4th from DFW", "1st B789 logged"
+# --------------------------------------------------------------------------
+
+
+def ordinal(n):
+    if 10 <= n % 100 <= 20:
+        return "%dth" % n
+    return "%d%s" % (n, {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th"))
+
+
+def airline_key(callsign):
+    """The ICAO airline prefix of a callsign, or "" for private aircraft.
+
+    Counted on this rather than the IATA code, which is blank whenever no route
+    source knew the flight.
+    """
+    prefix = (callsign or "")[:3]
+    if len(prefix) == 3 and prefix.isalpha() and callsign[3:4].isdigit():
+        return prefix
+    return ""
+
+
+def overhead_today(conn, within_nm, now):
+    """Today's passes that came inside the ring, in the order they entered it.
+
+    Ordered by when each entered the ring rather than when it was first seen
+    27nm out, so a flight's number does not change when a slower one that was
+    picked up earlier arrives after it.
+    """
+    midnight = int(datetime.fromtimestamp(now, HOME_TZ).replace(
+        hour=0, minute=0, second=0, microsecond=0).timestamp())
+    rows = conn.execute(
+        "SELECT p.id, p.hex, p.callsign, p.airline, p.phase, p.type, p.origin,"
+        " r.brand_icao, (SELECT MIN(s.seen_at) FROM sightings s"
+        "   WHERE s.pass_id = p.id AND s.dst <= ?) AS entered"
+        " FROM passes p LEFT JOIN routes r ON r.callsign = p.callsign"
+        " WHERE p.last_seen >= ? AND p.min_dst <= ?",
+        (within_nm, midnight, within_nm),
+    ).fetchall()
+
+    entries = []
+    for row in rows:
+        if row["entered"] is None or row["entered"] < midnight:
+            continue
+        callsign, _ = display_identity(
+            (row["callsign"] or "").strip(), row["airline"] or "",
+            row["phase"], row["brand_icao"] or "")
+        entries.append({
+            "id": row["id"],
+            "hex": row["hex"],
+            "type": row["type"] or "",
+            "origin": row["origin"] or "",
+            "airline": airline_key(callsign),
+            "entered": row["entered"],
+        })
+    entries.sort(key=lambda e: (e["entered"], e["id"]))
+    return entries
+
+
+def days_since_type(conn, icao_type, within_nm, today_ids, now):
+    """Calendar days since this type was last overhead, or None if never."""
+    rows = conn.execute(
+        "SELECT id, last_seen FROM passes WHERE type=? AND min_dst <= ?"
+        " ORDER BY last_seen DESC", (icao_type, within_nm))
+    for row in rows:
+        if row["id"] not in today_ids:
+            today = datetime.fromtimestamp(now, HOME_TZ).date()
+            return (today - datetime.fromtimestamp(row["last_seen"], HOME_TZ).date()).days
+    return None
+
+
+def pick_fact(conn, entry, earlier, flight, within_nm, today_ids, now):
+    """The most interesting thing to say about one flight, or "".
+
+    Kept to 16 characters or so, which is what fits across a 64px display.
+    """
+    def nth(key):
+        return 1 + sum(1 for e in earlier if e[key] == entry[key])
+
+    if entry["type"] and nth("type") == 1:
+        days = days_since_type(conn, entry["type"], within_nm, today_ids, now)
+        if days is None:
+            return "1st %s logged" % entry["type"]
+        if days >= RARE_TYPE_DAYS:
+            return "1st %s in %dd" % (entry["type"], days)
+
+    visit = nth("hex")
+    if visit > 1:
+        return "%s visit today" % ordinal(visit)
+
+    airline_n = nth("airline") if entry["airline"] else 0
+    airline_fact = "%s %s today" % (
+        ordinal(airline_n), flight["airline"] or entry["airline"])
+    if airline_n and airline_n % AIRLINE_MILESTONE == 0:
+        return airline_fact
+
+    # Whichever of the two is scarcer today says more: "2nd UA today" beats
+    # "5th from DEN", and "4th from DFW" beats "97th DL today".
+    origin = entry["origin"] if entry["origin"] != HOME_IATA else ""
+    origin_n = nth("origin") if origin else 0
+    if origin_n and (not airline_n or origin_n <= airline_n):
+        return "%s from %s" % (ordinal(origin_n), origin)
+    return airline_fact if airline_n else ""
+
+
+def add_facts(conn, rows_and_flights, within_nm, now):
+    """Attach a "fact" to each flight. Counts only passes inside within_nm.
+
+    Inbound flights have not entered the ring yet, so they are numbered as if
+    they will, in the order they are due.
+    """
+    if not rows_and_flights:
+        return
+    entries = overhead_today(conn, within_nm, now)
+    today_ids = {e["id"] for e in entries}
+    position = {e["id"]: i for i, e in enumerate(entries)}
+
+    for pass_id, flight in rows_and_flights:
+        if pass_id not in position:
+            position[pass_id] = len(entries)
+            entries.append({
+                "id": pass_id,
+                "hex": flight["hex"],
+                "type": flight["type"],
+                "origin": flight["origin"],
+                "airline": airline_key(flight["callsign"]),
+            })
+        i = position[pass_id]
+        flight["fact"] = pick_fact(
+            conn, entries[i], entries[:i], flight, within_nm, today_ids, now)
 
 
 def recent_overhead(conn, within_mi, window_sec, lead_sec=INBOUND_LEAD_SEC):
@@ -1224,7 +1375,7 @@ def recent_overhead(conn, within_mi, window_sec, lead_sec=INBOUND_LEAD_SEC):
         if item:
             item["inbound"] = False
             item["eta_sec"] = 0
-            flights.append(item)
+            flights.append((row["id"], item))
             seen_ids.add(row["id"])
 
     # Aircraft on their way in, so the display can name one before it arrives
@@ -1232,7 +1383,10 @@ def recent_overhead(conn, within_mi, window_sec, lead_sec=INBOUND_LEAD_SEC):
     flights.extend(inbound_passes(conn, within_nm, lead_sec, now, seen_ids))
 
     # Those already overhead first, then the soonest to arrive.
-    flights.sort(key=lambda f: (f["inbound"], f["eta_sec"] or 0, f["dst_nm"] or 0))
+    flights.sort(key=lambda pair: (
+        pair[1]["inbound"], pair[1]["eta_sec"] or 0, pair[1]["dst_nm"] or 0))
+    add_facts(conn, flights, within_nm, now)
+    flights = [item for _, item in flights]
 
     return {
         "flights": flights,

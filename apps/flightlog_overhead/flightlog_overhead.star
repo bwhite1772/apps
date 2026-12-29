@@ -61,6 +61,12 @@ SIDECAR_TTL = 15
 FRAME_DELAY_MS = 100
 FRAMES_PER_FLIGHT = 30
 
+# The bottom line alternates between a fact about the flight and its altitude.
+# A lone flight has no fixed dwell, and runs at Pixlet's default 50ms a frame.
+FACT_FRAMES = 60
+ALT_FRAMES = 40
+CYCLE_FACT_FRAMES = 18
+
 # A 2-mile, 60-second window realistically holds one or two aircraft, but the
 # radius is configurable and a loose one can return a dozen. Cap the cycle so it
 # fits inside an app's dwell time - anything past that would never be seen, and
@@ -166,11 +172,13 @@ def render_flight_list(flights):
             gspeed = int(f.get("gs_kt") or 0),
             iata = f.get("airline") or "",
             inbound = f.get("inbound") or False,
+            fact = f.get("fact") or "",
         ))
 
     frames = []
     for f in flights:
-        widget = flight_widget(
+        fact = f.get("fact") or ""
+        args = dict(
             flight_num = f.get("callsign") or f.get("reg") or "???",
             orig = f.get("origin") or "???",
             dest = f.get("destination") or "???",
@@ -181,11 +189,13 @@ def render_flight_list(flights):
             scroll = False,
             inbound = f.get("inbound") or False,
         )
+        widget = flight_widget(**args)
+        fact_widget = flight_widget(bottom_fact = fact, **args) if fact else widget
 
         # Animation advances one child per frame, so holding a flight on screen
         # means repeating it for as many frames as the dwell is worth.
-        for _ in range(FRAMES_PER_FLIGHT):
-            frames.append(widget)
+        for i in range(FRAMES_PER_FLIGHT):
+            frames.append(fact_widget if i < CYCLE_FACT_FRAMES else widget)
 
     return render.Root(
         delay = FRAME_DELAY_MS,
@@ -361,7 +371,7 @@ def render_flight(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata):
         child = flight_widget(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata),
     )
 
-def flight_widget(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata, scroll = True, inbound = False):
+def flight_widget(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata, scroll = True, inbound = False, fact = "", bottom_fact = ""):
     if not iata:
         iata = resolve_iata("", flight_num)
     logo_bytes = fetch_logo(iata)
@@ -374,6 +384,17 @@ def flight_widget(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata, s
         logo_widget = render.Image(src = logo_bytes, width = 16, height = 16)
     else:
         logo_widget = render.Box(width = 16, height = 16)
+
+    alt_line = render.Text(content = alt_label, color = "#00FF88", font = "tb-8")
+    if bottom_fact:
+        # The caller is already animating, so it picks which line to show.
+        bottom = fact_line(bottom_fact)
+    elif fact:
+        bottom = render.Animation(
+            children = [fact_line(fact)] * FACT_FRAMES + [alt_line] * ALT_FRAMES,
+        )
+    else:
+        bottom = alt_line
 
     # Marquees are animations in their own right, and nesting those inside the
     # Animation used to cycle flights misbehaves, so the multi-flight path asks
@@ -410,8 +431,16 @@ def flight_widget(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata, s
                     render.Text(content = speed_label, color = "#FF8844", font = "tb-8"),
                 ],
             ),
-            render.Text(content = alt_label, color = "#00FF88", font = "tb-8"),
+            bottom,
         ],
+    )
+
+def fact_line(fact):
+    # Same height as the altitude text it alternates with. The narrow font fits
+    # 16 characters across the display, where tb-8 manages about 12.
+    return render.Box(
+        height = 8,
+        child = render.Text(content = fact, color = "#FFDD55", font = "tom-thumb"),
     )
 
 def no_flights_screen():
