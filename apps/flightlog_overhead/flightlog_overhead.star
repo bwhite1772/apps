@@ -57,15 +57,15 @@ LOGO_BASE = "https://pics.avs.io/32/32"
 # schedule database that recycled flight numbers have made stale.
 SIDECAR_TTL = 15
 
-# Each flight holds the screen for FRAMES_PER_FLIGHT * FRAME_DELAY_MS ms.
+# Several flights share CYCLE_FRAMES * FRAME_DELAY_MS ms of screen time equally.
 FRAME_DELAY_MS = 100
-FRAMES_PER_FLIGHT = 30
+CYCLE_FRAMES = 120
 
-# The bottom line alternates between a fact about the flight and its altitude.
-# A lone flight has no fixed dwell, and runs at Pixlet's default 50ms a frame.
-FACT_FRAMES = 60
-ALT_FRAMES = 40
-CYCLE_FACT_FRAMES = 18
+# The bottom line rotates through facts about the flight, then its altitude.
+# A lone flight shows them all, at Pixlet's default 50ms a frame. When several
+# share the screen, each shows only as many as can stay up long enough to read.
+LINE_FRAMES = 40
+MIN_CYCLE_LINE_FRAMES = 15
 
 # A 2-mile, 60-second window realistically holds one or two aircraft, but the
 # radius is configurable and a loose one can return a dozen. Cap the cycle so it
@@ -172,12 +172,14 @@ def render_flight_list(flights):
             gspeed = int(f.get("gs_kt") or 0),
             iata = f.get("airline") or "",
             inbound = f.get("inbound") or False,
-            fact = f.get("fact") or "",
+            facts = f.get("facts") or [],
         ))
+
+    flight_frames = CYCLE_FRAMES // len(flights)
+    max_facts = flight_frames // MIN_CYCLE_LINE_FRAMES - 1
 
     frames = []
     for f in flights:
-        fact = f.get("fact") or ""
         args = dict(
             flight_num = f.get("callsign") or f.get("reg") or "???",
             orig = f.get("origin") or "???",
@@ -189,13 +191,14 @@ def render_flight_list(flights):
             scroll = False,
             inbound = f.get("inbound") or False,
         )
-        widget = flight_widget(**args)
-        fact_widget = flight_widget(bottom_fact = fact, **args) if fact else widget
+        facts = (f.get("facts") or [])[:max_facts]
+        widgets = [flight_widget(bottom_fact = fact, **args) for fact in facts]
+        widgets.append(flight_widget(**args))
 
         # Animation advances one child per frame, so holding a flight on screen
         # means repeating it for as many frames as the dwell is worth.
-        for i in range(FRAMES_PER_FLIGHT):
-            frames.append(fact_widget if i < CYCLE_FACT_FRAMES else widget)
+        for i in range(flight_frames):
+            frames.append(widgets[i * len(widgets) // flight_frames])
 
     return render.Root(
         delay = FRAME_DELAY_MS,
@@ -371,7 +374,7 @@ def render_flight(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata):
         child = flight_widget(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata),
     )
 
-def flight_widget(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata, scroll = True, inbound = False, fact = "", bottom_fact = ""):
+def flight_widget(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata, scroll = True, inbound = False, facts = [], bottom_fact = ""):
     if not iata:
         iata = resolve_iata("", flight_num)
     logo_bytes = fetch_logo(iata)
@@ -389,9 +392,13 @@ def flight_widget(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata, s
     if bottom_fact:
         # The caller is already animating, so it picks which line to show.
         bottom = fact_line(bottom_fact)
-    elif fact:
+    elif facts:
         bottom = render.Animation(
-            children = [fact_line(fact)] * FACT_FRAMES + [alt_line] * ALT_FRAMES,
+            children = [
+                line
+                for line in [fact_line(fact) for fact in facts] + [alt_line]
+                for _ in range(LINE_FRAMES)
+            ],
         )
     else:
         bottom = alt_line
