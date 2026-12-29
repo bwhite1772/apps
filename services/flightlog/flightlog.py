@@ -1285,42 +1285,49 @@ def days_since_type(conn, icao_type, within_nm, today_ids, now):
     return None
 
 
-def pick_fact(conn, entry, earlier, flight, within_nm, today_ids, now):
-    """The most interesting thing to say about one flight, or "".
+def pick_facts(conn, entry, earlier, flight, within_nm, today_ids, now):
+    """Everything worth saying about one flight, most interesting first.
 
-    Kept to 16 characters or so, which is what fits across a 64px display.
+    Each is kept to 16 characters or so, which is what fits across a 64px
+    display.
     """
     def nth(key):
         return 1 + sum(1 for e in earlier if e[key] == entry[key])
 
-    if entry["type"] and nth("type") == 1:
-        days = days_since_type(conn, entry["type"], within_nm, today_ids, now)
-        if days is None:
-            return "1st %s logged" % entry["type"]
-        if days >= RARE_TYPE_DAYS:
-            return "1st %s in %dd" % (entry["type"], days)
+    ranked = []  # (rank, text), lowest rank shown first
+
+    # Whichever of origin and airline is scarcer today says more: "2nd UA today"
+    # beats "5th from DEN", and "4th from DFW" beats "97th DL today".
+    if entry["origin"] and entry["origin"] != HOME_IATA:
+        n = nth("origin")
+        ranked.append(((3, n), "%s from %s" % (ordinal(n), entry["origin"])))
+    if entry["airline"]:
+        n = nth("airline")
+        rank = (2, 0) if n % AIRLINE_MILESTONE == 0 else (3, n)
+        ranked.append((rank, "%s %s today" % (
+            ordinal(n), flight["airline"] or entry["airline"])))
+
+    if entry["type"]:
+        n = nth("type")
+        rank, text = (4, 0), "%s %s today" % (ordinal(n), entry["type"])
+        if n == 1:
+            days = days_since_type(conn, entry["type"], within_nm, today_ids, now)
+            if days is None:
+                rank, text = (0, 0), "1st %s logged" % entry["type"]
+            elif days >= RARE_TYPE_DAYS:
+                rank, text = (0, 0), "1st %s in %dd" % (entry["type"], days)
+        ranked.append((rank, text))
 
     visit = nth("hex")
     if visit > 1:
-        return "%s visit today" % ordinal(visit)
+        ranked.append(((1, 0), "%s visit today" % ordinal(visit)))
 
-    airline_n = nth("airline") if entry["airline"] else 0
-    airline_fact = "%s %s today" % (
-        ordinal(airline_n), flight["airline"] or entry["airline"])
-    if airline_n and airline_n % AIRLINE_MILESTONE == 0:
-        return airline_fact
-
-    # Whichever of the two is scarcer today says more: "2nd UA today" beats
-    # "5th from DEN", and "4th from DFW" beats "97th DL today".
-    origin = entry["origin"] if entry["origin"] != HOME_IATA else ""
-    origin_n = nth("origin") if origin else 0
-    if origin_n and (not airline_n or origin_n <= airline_n):
-        return "%s from %s" % (ordinal(origin_n), origin)
-    return airline_fact if airline_n else ""
+    ranked.sort(key=lambda r: r[0])
+    return [text for _, text in ranked]
 
 
 def add_facts(conn, rows_and_flights, within_nm, now):
-    """Attach a "fact" to each flight. Counts only passes inside within_nm.
+    """Attach "facts" to each flight. Counts only passes inside within_nm.
 
     Inbound flights have not entered the ring yet, so they are numbered as if
     they will, in the order they are due.
@@ -1342,8 +1349,10 @@ def add_facts(conn, rows_and_flights, within_nm, now):
                 "airline": airline_key(flight["callsign"]),
             })
         i = position[pass_id]
-        flight["fact"] = pick_fact(
+        flight["facts"] = pick_facts(
             conn, entries[i], entries[:i], flight, within_nm, today_ids, now)
+        # For displays that predate the carousel.
+        flight["fact"] = flight["facts"][0] if flight["facts"] else ""
 
 
 def recent_overhead(conn, within_mi, window_sec, lead_sec=INBOUND_LEAD_SEC):

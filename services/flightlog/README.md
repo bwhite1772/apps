@@ -257,15 +257,17 @@ Atlanta can refute an origin 230 miles away — only OpenSky fixes that half.
 
 ### Facts
 
-Each flight in `/recent` carries a short `fact` for the display's bottom line.
-The first that applies wins:
+Each flight in `/recent` carries short `facts` for the display's bottom line,
+which rotates through them. They are listed most interesting first, because a
+display with several flights to show only has time for the first one or two:
 
 1. `1st B789 logged` / `1st B789 in 5d` - a type never logged overhead, or not
    for at least 3 days
 2. `2nd visit today` - the same airframe back again
 3. `100th DL today` - every 25th flight by one airline
-4. `4th from DFW` or `2nd UA today` - today's count for the origin or the
-   airline, whichever is lower
+4. `4th from DFW` and `7th UA today` - today's counts for the origin and the
+   airline, lower first
+5. `12th B738 today` - today's count for the type
 
 Only passes inside the request's `within_mi` count, and "today" starts at
 midnight in `FLIGHTLOG_TZ`. Airlines are counted under the brand shown on the
