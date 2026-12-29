@@ -29,7 +29,7 @@ caches the far end so each callsign is looked up once rather than every render.
 
 ## What it does
 
-- Polls a free, keyless ADS-B feed (adsb.lol, falling back to adsb.fi)
+- Polls a free, keyless ADS-B feed ([adsb.fi](https://adsb.fi/), falling back to adsb.lol)
 - Logs every airborne sighting to SQLite
 - Groups sightings into **passes** — one airframe crossing the local airspace
 - Infers each pass's phase (`arriving` / `departing` / `overflight` / `local`)
@@ -98,10 +98,11 @@ Configure entirely by environment variable:
 | `FLIGHTLOG_PORT` | `8470` | HTTP listen port |
 | `FLIGHTLOG_BIND` | `::` | Listen address; dual-stack by default |
 | `FLIGHTLOG_DB` | `./flightlog.db` | SQLite path |
-| `FLIGHTLOG_POLL_SEC` | `15` | Feed poll interval |
+| `FLIGHTLOG_POLL_SEC` | `30` | Feed poll interval |
 | `FLIGHTLOG_HOME_ICAO` / `_IATA` | `KATL` / `ATL` | Airport used for route correction |
 | `FLIGHTLOG_RETAIN_DAYS` | `30` | Sighting retention window |
 | `OPENSKY_CLIENT_ID` / `_SECRET` | unset | Optional; enables observed routes |
+| `FLIGHTLOG_HOME_MAINLINE_ICAO` / `_IATA` | `DAL` / `DL` | Mainline that owns the home airport, for ambiguous regionals |
 | `OPENSKY_DAILY_MAX` | `2000` | Hard cap on lookups/day before degrading to adsbdb |
 
 ### OpenSky credentials (optional but recommended)
@@ -138,6 +139,55 @@ Two quirks worth knowing, both handled in `OpenSky.route_for`:
   landed, the previous leg's arrival airport is used instead when that happens.
   This is what turns a reported `3GE7 > KATL` into the correct `BQK > ATL`.
 
+### Regional operators and mainline branding
+
+Regional carriers fly under their own callsign but sell the seat as the mainline
+brand: `EDV4937` is Endeavor metal, but the passenger booked Delta 4937. adsbdb
+only ever reports the *operating* carrier (`9E`, `OO`, `RW`), so `/overhead` and
+`/recent` map the wholly-owned regionals back to their mainline:
+
+| Operator | Shown as | Logo |
+|---|---|---|
+| EDV Endeavor Air | `DAL…` | DL |
+| ENY Envoy Air | `AAL…` | AA |
+| JIA PSA Airlines | `AAL…` | AA |
+| PDT Piedmont Airlines | `AAL…` | AA |
+| QXE Horizon Air | `ASA…` | AS |
+
+Those five are wholly owned, so they have exactly one possible answer.
+
+SkyWest (`SKW`), Republic (`RPA`), Mesa (`ASH`) and GoJet (`GJS`) fly for several
+mainlines at once — SkyWest alone flies for Delta, United, American and Alaska —
+so the callsign cannot say which brand sold the seat. They are resolved a
+different way: **only when we watched the aircraft arrive at or depart from the
+home airport**, in which case it is mapped to `FLIGHTLOG_HOME_MAINLINE_ICAO`
+(default `DAL`). A hub is dominated by its own carrier, and a regional serving it
+is nearly always feeding that carrier.
+
+Overflights are never mapped, because they belong to somebody else's hub. This
+log shows why the distinction matters:
+
+```
+SKW3961  ATW >ATL  arriving    -> DAL3961   (Delta Connection)
+SKW4107  MSP >ATL  arriving    -> DAL4107   (MSP is a Delta hub)
+SKW5009  DFW >BRO  overflight  -> SKW5009   (American Eagle, just passing)
+```
+
+This is a heuristic and will be wrong for a competitor's regional flight routed
+through the hub — `RPA` is the shakiest, since Republic flies for American and
+United into ATL as well. Drop any operator from `AMBIGUOUS_REGIONALS` to leave it
+unmapped.
+
+The stored history keeps the truth. `callsign` and `airline` in the API are the
+rebranded values; `operator_callsign` and `operator_airline` carry what actually
+flew, and the `passes` table records only the latter. The mapping is therefore a
+presentation layer that can change without rewriting the log.
+
+ICAO form (`DAL4937`) is used rather than IATA (`DL4937`) to match the rest of
+the display, which shows ICAO callsigns throughout. This assumes the regional's
+flight number matches the mainline's — a reliable convention for these carriers,
+but not a guarantee.
+
 ### Keeping it up
 
 The Starlark app **cannot** catch a refused connection (`http.get` raises and
@@ -159,7 +209,8 @@ curl localhost:8470/stats
 ```
 
 `/recent` is what the display uses: every aircraft that came within `within_mi`
-during the last `since_sec`, closest first. It keys on **closest approach inside
+during the last `since_sec`, closest first, then any due to arrive within
+`lead_sec` (default 90, 0 for none). It keys on **closest approach inside
 the window**, not current position — an aircraft that passed directly overhead
 40 seconds ago is exactly what this is for, even though it is now miles away.
 

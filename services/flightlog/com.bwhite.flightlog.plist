@@ -24,7 +24,7 @@
         <key>FLIGHTLOG_DISPLAY_WINDOW_SEC</key>
         <string>60</string>
         <key>FLIGHTLOG_POLL_SEC</key>
-        <string>15</string>
+        <string>30</string>
         <key>FLIGHTLOG_PORT</key>
         <string>8470</string>
         <key>FLIGHTLOG_HOME_ICAO</key>

@@ -69,6 +69,7 @@ MAX_FLIGHTS = 4
 
 DEFAULT_DISPLAY_MI = "2"
 DEFAULT_WINDOW_SEC = "60"
+DEFAULT_INBOUND_SEC = "90"
 
 # These feeds are donated community infrastructure, so poll politely. A
 # callsign's route is static for the day, so cache it far longer.
@@ -110,7 +111,7 @@ def get_schema():
             schema.Text(
                 id = "sidecar_url",
                 name = "Flightlog URL (optional)",
-                desc = "e.g. http://flightlog.internal:8470 - gives corrected routes and recent-pass history. Leave blank to query the public feeds directly.",
+                desc = "e.g. http://flightlog-bwhite1772.internal:8470 - gives corrected routes and recent-pass history. Leave blank to query the public feeds directly.",
                 icon = "database",
                 default = "",
             ),
@@ -128,14 +129,21 @@ def get_schema():
                 icon = "clock",
                 default = DEFAULT_WINDOW_SEC,
             ),
+            schema.Text(
+                id = "inbound_sec",
+                name = "Inbound window (seconds)",
+                desc = "Also show aircraft due overhead within this many seconds; 0 turns this off (default: 90). Needs the Flightlog URL.",
+                icon = "planeArrival",
+                default = DEFAULT_INBOUND_SEC,
+            ),
         ],
     )
 
-def fetch_recent_from_sidecar(base_url, within_mi, window_sec):
+def fetch_recent_from_sidecar(base_url, within_mi, window_sec, inbound_sec):
     if base_url.endswith("/"):
         base_url = base_url[:-1]
 
-    url = "%s/recent?within_mi=%s&since_sec=%s" % (base_url, within_mi, window_sec)
+    url = "%s/recent?within_mi=%s&since_sec=%s&lead_sec=%s" % (base_url, within_mi, window_sec, inbound_sec)
     rep = http.get(url, ttl_seconds = SIDECAR_TTL)
     if rep.status_code != 200:
         print("flightlog unreachable: HTTP %d" % rep.status_code)
@@ -157,6 +165,7 @@ def render_flight_list(flights):
             alt_ft = int(f.get("alt_ft") or 0),
             gspeed = int(f.get("gs_kt") or 0),
             iata = f.get("airline") or "",
+            inbound = f.get("inbound") or False,
         ))
 
     frames = []
@@ -170,6 +179,7 @@ def render_flight_list(flights):
             gspeed = int(f.get("gs_kt") or 0),
             iata = f.get("airline") or "",
             scroll = False,
+            inbound = f.get("inbound") or False,
         )
 
         # Animation advances one child per frame, so holding a flight on screen
@@ -256,9 +266,10 @@ def main(config):
     sidecar_url = (config.get("sidecar_url") or "").strip()
     display_mi = (config.get("display_mi") or DEFAULT_DISPLAY_MI).strip()
     window_sec = (config.get("window_sec") or DEFAULT_WINDOW_SEC).strip()
+    inbound_sec = (config.get("inbound_sec") or DEFAULT_INBOUND_SEC).strip()
 
     if sidecar_url:
-        flights = fetch_recent_from_sidecar(sidecar_url, display_mi, window_sec)
+        flights = fetch_recent_from_sidecar(sidecar_url, display_mi, window_sec, inbound_sec)
         print("flightlog: %d flight(s) within %s mi in the last %s s" %
               (len(flights), display_mi, window_sec))
         if flights:
@@ -350,7 +361,7 @@ def render_flight(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata):
         child = flight_widget(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata),
     )
 
-def flight_widget(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata, scroll = True):
+def flight_widget(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata, scroll = True, inbound = False):
     if not iata:
         iata = resolve_iata("", flight_num)
     logo_bytes = fetch_logo(iata)
@@ -382,7 +393,10 @@ def flight_widget(flight_num, orig, dest, aircraft_type, alt_ft, gspeed, iata, s
                     render.Box(width = 6, height = 16),
                     render.Column(
                         children = [
-                            line(flight_num, "#FFFFFF"),
+                            # Amber rather than white when the aircraft has not
+                            # arrived yet, so the display is not claiming
+                            # something is overhead while it is still inbound.
+                            line(flight_num, "#FFAA00" if inbound else "#FFFFFF"),
                             line(route, "#00CCFF"),
                         ],
                     ),
