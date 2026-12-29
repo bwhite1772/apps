@@ -6,7 +6,7 @@ desc: Shows the top four routes, airlines and aircraft types that have passed ov
 author: bwhite1772
 fileName: flightlog_stats.star
 packageName: flightlog_stats
-recommendedInterval: 15
+recommendedInterval: 1
 category: transportation
 tags:
   - flights

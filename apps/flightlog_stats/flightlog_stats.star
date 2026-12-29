@@ -12,8 +12,8 @@ load("schema.star", "schema")
 # Leaderboards from the flightlog sidecar (services/flightlog in this repo),
 # the companion to the flightlog_overhead app.
 
-# Counts over several hours barely move from one minute to the next.
-STATS_TTL = 300
+# The sidecar logs new positions about this often, so asking sooner gains nothing.
+STATS_TTL = 30
 
 ROWS = 4
 ROW_WIDTH = 64

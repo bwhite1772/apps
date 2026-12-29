@@ -6,7 +6,7 @@ desc: Shows aircraft that passed within a few miles in the last minute, with air
 author: bwhite1772
 fileName: flightlog_overhead.star
 packageName: flightlog_overhead
-recommendedInterval: 5
+recommendedInterval: 0
 category: transportation
 tags:
   - flights
