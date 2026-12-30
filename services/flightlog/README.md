@@ -149,11 +149,11 @@ only ever reports the *operating* carrier (`9E`, `OO`, `RW`), so `/overhead` and
 
 | Operator | Shown as | Logo |
 |---|---|---|
-| EDV Endeavor Air | `DAL…` | DL |
-| ENY Envoy Air | `AAL…` | AA |
-| JIA PSA Airlines | `AAL…` | AA |
-| PDT Piedmont Airlines | `AAL…` | AA |
-| QXE Horizon Air | `ASA…` | AS |
+| EDV Endeavor Air | `DL…` | DL |
+| ENY Envoy Air | `AA…` | AA |
+| JIA PSA Airlines | `AA…` | AA |
+| PDT Piedmont Airlines | `AA…` | AA |
+| QXE Horizon Air | `AS…` | AS |
 
 Those five are wholly owned, so they have exactly one possible answer.
 
@@ -169,9 +169,9 @@ Overflights are never mapped, because they belong to somebody else's hub. This
 log shows why the distinction matters:
 
 ```
-SKW3961  ATW >ATL  arriving    -> DAL3961   (Delta Connection)
-SKW4107  MSP >ATL  arriving    -> DAL4107   (MSP is a Delta hub)
-SKW5009  DFW >BRO  overflight  -> SKW5009   (American Eagle, just passing)
+SKW3961  ATW >ATL  arriving    -> DL3961    (Delta Connection)
+SKW4107  MSP >ATL  arriving    -> DL4107    (MSP is a Delta hub)
+SKW5009  DFW >BRO  overflight  -> OO5009    (American Eagle, just passing)
 ```
 
 This is a heuristic and will be wrong for a competitor's regional flight routed
@@ -180,14 +180,23 @@ United into ATL as well. Drop any operator from `AMBIGUOUS_REGIONALS` to leave i
 unmapped.
 
 The stored history keeps the truth. `callsign` and `airline` in the API are the
-rebranded values; `operator_callsign` and `operator_airline` carry what actually
+rebranded values; `icao_callsign` is the rebranded callsign in
+ICAO form, and `operator_callsign` and `operator_airline` carry what actually
 flew, and the `passes` table records only the latter. The mapping is therefore a
 presentation layer that can change without rewriting the log.
 
-ICAO form (`DAL4937`) is used rather than IATA (`DL4937`) to match the rest of
-the display, which shows ICAO callsigns throughout. This assumes the regional's
-flight number matches the mainline's — a reliable convention for these carriers,
-but not a guarantee.
+### IATA codes
+
+Flights and airports are shown with IATA codes (`DL4937`, `LIR`). The flight
+number comes from FR24's answer when there is one. Otherwise it is the airline's
+IATA code plus the callsign's digits, which is usually right, but some airlines
+use callsigns that differ from the flight number (`BAW22K`). Private aircraft and
+airlines with no IATA code keep their callsign.
+
+Airports are translated with `airports.json`, built from OurAirports by
+`update_airports.py`. Airports with no IATA code keep their ICAO or local code.
+Older rows holding ICAO codes are converted at startup. None of this makes any
+extra API calls.
 
 ### Keeping it up
 
@@ -232,7 +241,7 @@ yields only one or two samples and a fast aircraft can slip through entirely.
 
 ```json
 {
-  "callsign": "AAL2578", "type": "B738", "reg": "N301NW",
+  "callsign": "AA2578", "icao_callsign": "AAL2578", "type": "B738", "reg": "N301NW",
   "origin": "ATL", "destination": "SAN", "airline": "AA",
   "route_source": "adsbdb+observed", "confidence": 0.95,
   "phase": "departing", "alt_ft": 7200, "gs_kt": 292,
