@@ -234,8 +234,6 @@ def fetch_route(callsign):
     return (origin, dest, airline, route.get("callsign_iata") or "")
 
 def fmt_alt(alt_ft):
-    if alt_ft >= 18000:
-        return "FL%d" % (alt_ft // 100)
     if alt_ft >= 1000:
         k = alt_ft // 1000
         r = (alt_ft % 1000) // 100
