@@ -215,27 +215,25 @@ def fetch_positions(lat_str, lon_str, radius_nm):
     return ([], "no feed")
 
 def fetch_route(callsign):
-    # Returns (origin_iata, dest_iata, airline_iata); any may be "" if adsbdb
+    # Returns (origin, dest, airline, flight number), all IATA; any may be "" if adsbdb
     # has no record for this callsign (common for GA and repositioning flights).
     if not callsign:
-        return ("", "", "")
+        return ("", "", "", "")
 
     rep = http.get("%s/%s" % (ADSBDB_BASE, callsign), ttl_seconds = ROUTE_TTL)
     if rep.status_code != 200:
-        return ("", "", "")
+        return ("", "", "", "")
 
     route = (rep.json().get("response") or {}).get("flightroute")
     if not route:
-        return ("", "", "")
+        return ("", "", "", "")
 
     origin = (route.get("origin") or {}).get("iata_code") or ""
     dest = (route.get("destination") or {}).get("iata_code") or ""
     airline = (route.get("airline") or {}).get("iata") or ""
-    return (origin, dest, airline)
+    return (origin, dest, airline, route.get("callsign_iata") or "")
 
 def fmt_alt(alt_ft):
-    if alt_ft >= 18000:
-        return "FL%d" % (alt_ft // 100)
     if alt_ft >= 1000:
         k = alt_ft // 1000
         r = (alt_ft % 1000) // 100
@@ -263,6 +261,11 @@ def resolve_iata(flight_field, callsign_field):
         icao = icao_from_callsign(callsign_field)
         return ICAO_TO_IATA.get(icao, icao)
     return ""
+
+def iata_flight(callsign):
+    """DAL1234 -> DL1234, for airlines in ICAO_TO_IATA; others are unchanged."""
+    icao = icao_from_callsign(callsign)
+    return ICAO_TO_IATA.get(icao, icao) + callsign[len(icao):]
 
 def fetch_logo(iata_code):
     if not iata_code:
@@ -350,14 +353,14 @@ def main(config):
     alt_ft = int(best.get("alt_baro") or 0)
     gspeed = int(best.get("gs") or 0)
 
-    orig_iata, dest_iata, airline_iata = fetch_route(callsign_field)
+    orig_iata, dest_iata, airline_iata, flight_iata = fetch_route(callsign_field)
     orig = orig_iata or "???"
     dest = dest_iata or "???"
 
     # adsbdb gives us the airline's IATA code directly, which covers every
     # carrier rather than just the handful in ICAO_TO_IATA.
-    flight_num = callsign_field or best.get("r") or "???"
     iata = airline_iata or resolve_iata("", callsign_field)
+    flight_num = flight_iata or iata_flight(callsign_field) or best.get("r") or "???"
 
     return render_flight(
         flight_num = flight_num,

@@ -26,6 +26,7 @@ Configuration is entirely by environment variable; see CONFIG below.
 import json
 import math
 import os
+import re
 import socket
 import sqlite3
 import threading
@@ -155,20 +156,36 @@ OPENSKY_API = "https://opensky-network.org/api"
 
 USER_AGENT = "flightlog/1.0 (personal pixel display; stdlib urllib)"
 
-# Most North American ICAO identifiers are just the IATA code with a prefix
-# letter, which covers essentially all traffic near a US hub. Everything else
-# needs a lookup, so carry a small table of the long-haul airports that
-# realistically show up overhead and fall back to the raw ICAO code.
-ICAO_IATA_AIRPORTS = {
-    "EGLL": "LHR", "EGKK": "LGW", "EHAM": "AMS", "LFPG": "CDG", "EDDF": "FRA",
-    "EDDM": "MUC", "LEMD": "MAD", "LEBL": "BCN", "LIRF": "FCO", "LSZH": "ZRH",
-    "EIDW": "DUB", "LPPT": "LIS", "EKCH": "CPH", "ESSA": "ARN", "LTFM": "IST",
-    "OMDB": "DXB", "OTHH": "DOH", "OERK": "RUH", "RJTT": "HND", "RJAA": "NRT",
-    "RKSI": "ICN", "ZBAA": "PEK", "ZSPD": "PVG", "VHHH": "HKG", "WSSS": "SIN",
-    "YSSY": "SYD", "NZAA": "AKL", "SBGR": "GRU", "SAEZ": "EZE", "SKBO": "BOG",
-    "MMMX": "MEX", "MPTO": "PTY", "MKJS": "MBJ", "MDSD": "SDQ", "TJSJ": "SJU",
-    "MUHA": "HAV", "MROC": "SJO", "MGGT": "GUA", "SPJC": "LIM", "SEQM": "UIO",
+# Every airport with both codes, from OurAirports. update_airports.py rebuilds it.
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "airports.json")) as _f:
+    ICAO_IATA_AIRPORTS = json.load(_f)
+
+# Airline codes for flights whose route source did not supply one. Airlines
+# missing here use the code the source gave, or keep their ICAO callsign.
+ICAO_IATA_AIRLINES = {
+    "AAL": "AA", "AAR": "OZ", "AAY": "G4", "ABX": "GB", "ACA": "AC", "AEA": "UX",
+    "AFR": "AF", "AIC": "AI", "AMX": "AM", "ANA": "NH", "ANZ": "NZ", "ARG": "AR",
+    "ASA": "AS", "ASH": "YV", "ATN": "8C", "AUA": "OS", "AVA": "AV", "AWI": "ZW",
+    "AZU": "AD", "BAW": "BA", "BCS": "QY", "BEL": "SN", "BHS": "UP", "BOX": "3S",
+    "BWA": "BW", "CAL": "CI", "CAO": "CA", "CAY": "KX", "CCA": "CA", "CES": "MU",
+    "CFG": "DE", "CKK": "CK", "CKS": "K4", "CLX": "CV", "CMP": "CM", "CPA": "CX",
+    "CSN": "CZ", "DAL": "DL", "DHK": "D0", "DLH": "LH", "EDV": "9E", "EIN": "EI",
+    "ELY": "LY", "ENY": "MQ", "ETD": "EY", "ETH": "ET", "EVA": "BR", "FDX": "FX",
+    "FFT": "F9", "FIN": "AY", "FLE": "F8", "GEC": "LH", "GJS": "G7", "GLO": "G3",
+    "GTI": "5Y", "HAL": "HA", "IBE": "IB", "ICE": "FI", "ITY": "AZ", "JAL": "JL",
+    "JBU": "B6", "JIA": "OH", "JZA": "QK", "KAL": "KE", "KAP": "9K", "KLM": "KL",
+    "LAN": "LA", "LOT": "LO", "LPE": "LP", "LRC": "LR", "MSR": "MS", "MXY": "MX",
+    "NCA": "KZ", "NKS": "NK", "PAC": "PO", "PDT": "PT", "POE": "PD", "QFA": "QF",
+    "QTR": "QR", "QXE": "QX", "RAM": "AT", "RJA": "RJ", "ROU": "RV", "RPA": "YX",
+    "SAA": "SA", "SAS": "SK", "SCX": "SY", "SIA": "SQ", "SKW": "OO", "SLI": "5D",
+    "SVA": "SV", "SWA": "WN", "SWR": "LX", "TAI": "TA", "TAM": "JJ", "TAP": "TP",
+    "THY": "TK", "TSC": "TS", "UAE": "EK", "UAL": "UA", "UCA": "C5", "UPS": "5X",
+    "VIR": "VS", "VIV": "VB", "VOC": "Q6", "VOI": "Y4", "VOS": "N3", "VXP": "XP",
+    "WJA": "WS",
 }
+
+# An IATA flight number: two-character airline code, then up to four digits.
+IATA_FLIGHT = re.compile(r"(?=[A-Z0-9]*[A-Z])[A-Z0-9]{2}[0-9]{1,4}[A-Z]?")
 
 
 # Regional operators fly under their own callsign but sell the seat as the
@@ -248,7 +265,8 @@ def icao_to_iata_airport(icao):
         return icao
     if icao in ICAO_IATA_AIRPORTS:
         return ICAO_IATA_AIRPORTS[icao]
-    # K = contiguous US, C = Canada, P = Alaska/Pacific (PANC -> ANC).
+    # Small fields without an IATA code: drop the prefix to get the local one.
+    # K = contiguous US, C = Canada, P = Alaska/Pacific.
     if icao[0] in ("K", "C") or (icao[0] == "P" and icao[1] == "A"):
         return icao[1:]
     return icao
@@ -313,7 +331,9 @@ CREATE TABLE IF NOT EXISTS routes (
     -- daily quota in hours.
     opensky_tried_at INTEGER,
     -- painted_as from FR24: the mainline a regional's flight was sold as.
-    brand_icao  TEXT
+    brand_icao  TEXT,
+    -- The IATA flight number FR24 reported, e.g. DL4937.
+    flight_iata TEXT
 );
 
 CREATE TABLE IF NOT EXISTS aircraft (
@@ -345,6 +365,18 @@ def init_db():
             conn.execute("ALTER TABLE routes ADD COLUMN opensky_tried_at INTEGER")
         if "brand_icao" not in cols:
             conn.execute("ALTER TABLE routes ADD COLUMN brand_icao TEXT")
+        if "flight_iata" not in cols:
+            conn.execute("ALTER TABLE routes ADD COLUMN flight_iata TEXT")
+        # Rows logged before the airport table was complete hold ICAO codes.
+        for table in ("passes", "routes"):
+            for col in ("origin", "destination"):
+                for (code,) in conn.execute(
+                        "SELECT DISTINCT %s FROM %s WHERE length(%s)=4"
+                        % (col, table, col)).fetchall():
+                    iata = icao_to_iata_airport(code)
+                    if iata != code:
+                        conn.execute("UPDATE %s SET %s=? WHERE %s=?"
+                                     % (table, col, col), (iata, code))
     conn.close()
 
 
@@ -762,14 +794,17 @@ class FR24:
         airborne = [r for r in records if not r.get("flight_ended")]
         best = (airborne or records)[0]
 
-        marketing = best.get("flight") or ""
+        marketing = (best.get("flight") or "").strip().upper()
+        if not IATA_FLIGHT.fullmatch(marketing):
+            marketing = ""
         return {
             "origin": icao_to_iata_airport(best.get("orig_icao") or ""),
             # dest_icao_actual reflects a diversion; prefer it when present.
             "destination": icao_to_iata_airport(
                 best.get("dest_icao_actual") or best.get("dest_icao") or ""),
             "brand_icao": (best.get("painted_as") or "").upper(),
-            "airline_iata": marketing[:2].upper() if len(marketing) >= 2 else "",
+            "airline_iata": marketing[:2],
+            "flight_iata": marketing,
             "type": best.get("type") or "",
         }
 
@@ -890,7 +925,7 @@ def resolve_route(conn, pass_row):
 
         tried_at = int(time.time()) if worth_lookup else None
         osky = None
-        brand = ""
+        brand = flight_iata = ""
 
         # Paid, authoritative, and one credit - try it first and skip the free
         # sources entirely when it answers.
@@ -902,6 +937,7 @@ def resolve_route(conn, pass_row):
             dest = fr["destination"]
             airline = fr["airline_iata"]
             brand = fr["brand_icao"]
+            flight_iata = fr["flight_iata"]
             source = "fr24"
             if fr["type"]:
                 with conn:
@@ -910,6 +946,7 @@ def resolve_route(conn, pass_row):
         elif previous:
             origin, dest = previous["origin"], previous["destination"]
             airline, brand = previous["airline"], previous["brand_icao"] or ""
+            flight_iata = previous["flight_iata"] or ""
             source = previous["source"]
 
         if source == "none" and worth_lookup:
@@ -929,10 +966,10 @@ def resolve_route(conn, pass_row):
             with conn:
                 conn.execute(
                     "INSERT OR REPLACE INTO routes (callsign, origin, destination,"
-                    " airline, source, updated_at, opensky_tried_at, brand_icao)"
-                    " VALUES (?,?,?,?,?,?,?,?)",
+                    " airline, source, updated_at, opensky_tried_at, brand_icao,"
+                    " flight_iata) VALUES (?,?,?,?,?,?,?,?,?)",
                     (callsign, origin, dest, airline, source, int(time.time()),
-                     tried_at, brand),
+                     tried_at, brand, flight_iata),
                 )
 
     # Local observation wins over any database for the end we witnessed.
@@ -1049,7 +1086,7 @@ def route_was_attempted(row):
 
 
 def display_identity(raw_callsign, raw_airline, phase, brand_icao):
-    """The (callsign, airline) a flight is shown as.
+    """The (ICAO callsign, IATA airline) of the brand a flight is shown as.
 
     FR24 reports the brand a flight was sold under, so when we have it there is
     nothing to infer. The heuristic mapping only covers the gap when the route
@@ -1058,6 +1095,24 @@ def display_identity(raw_callsign, raw_airline, phase, brand_icao):
     if brand_icao and raw_callsign[3:]:
         return brand_icao + raw_callsign[3:], raw_airline
     return mainline_identity(raw_callsign, raw_airline, phase)
+
+
+def iata_identity(callsign, airline_iata, flight_iata=""):
+    """The (flight number, airline) to display, in IATA form where one exists.
+
+    Takes the branded callsign. FR24's flight number is preferred, since some
+    airlines fly under a callsign whose digits differ from it. Private aircraft
+    and airlines with no IATA code keep their callsign.
+    """
+    prefix = airline_key(callsign)
+    if not prefix:
+        return callsign, airline_iata
+    code = ICAO_IATA_AIRLINES.get(prefix) or airline_iata
+    if not code:
+        return callsign, ""
+    if flight_iata.startswith(code):
+        return flight_iata, code
+    return code + callsign[3:], code
 
 
 def describe_pass(conn, row, now, closest_nm=None):
@@ -1078,15 +1133,18 @@ def describe_pass(conn, row, now, closest_nm=None):
     raw_airline = row["airline"] or ""
 
     brand = conn.execute(
-        "SELECT brand_icao FROM routes WHERE callsign=?", (raw_callsign,)
+        "SELECT brand_icao, flight_iata FROM routes WHERE callsign=?", (raw_callsign,)
     ).fetchone() if raw_callsign else None
     brand_icao = (brand["brand_icao"] if brand else None) or ""
 
-    display_callsign, display_airline = display_identity(
+    icao_callsign, brand_airline = display_identity(
         raw_callsign, raw_airline, row["phase"], brand_icao)
+    display_callsign, display_airline = iata_identity(
+        icao_callsign, brand_airline, (brand["flight_iata"] if brand else None) or "")
 
     return {
         "callsign": display_callsign,
+        "icao_callsign": icao_callsign,
         "operator_callsign": raw_callsign,
         "operator_airline": raw_airline,
         "hex": row["hex"],
@@ -1346,7 +1404,7 @@ def add_facts(conn, rows_and_flights, within_nm, now):
                 "hex": flight["hex"],
                 "type": flight["type"],
                 "origin": flight["origin"],
-                "airline": airline_key(flight["callsign"]),
+                "airline": airline_key(flight["icao_callsign"]),
             })
         i = position[pass_id]
         flight["facts"] = pick_facts(
@@ -1449,11 +1507,12 @@ def top_overhead(conn, within_mi, since_hours, limit):
 
     return {
         "routes": [dict(r) for r in routes],
-        # The IATA code is what logos are filed under. Sources occasionally
-        # disagree on it, so take the one reported most often.
+        # The IATA code is what logos are filed under. For airlines not in the
+        # table, sources can disagree, so take the one reported most often.
         "airlines": [{
             "icao": k,
-            "iata": max(iata_codes[k], key=iata_codes[k].get) if k in iata_codes else "",
+            "iata": ICAO_IATA_AIRLINES.get(k) or (
+                max(iata_codes[k], key=iata_codes[k].get) if k in iata_codes else ""),
             "count": n,
         } for k, n in ranked],
         "types": [dict(r) for r in types],
