@@ -1,11 +1,37 @@
 load("http.star", "http")
+load("images/5X.png", LOGO_5X = "file")
 load("images/AA.png", LOGO_AA = "file")
+load("images/AC.png", LOGO_AC = "file")
+load("images/AF.png", LOGO_AF = "file")
+load("images/AM.png", LOGO_AM = "file")
 load("images/AS.png", LOGO_AS = "file")
 load("images/B6.png", LOGO_B6 = "file")
+load("images/BA.png", LOGO_BA = "file")
+load("images/BR.png", LOGO_BR = "file")
+load("images/CM.png", LOGO_CM = "file")
 load("images/DL.png", LOGO_DL = "file")
+load("images/EJA.png", LOGO_EJA = "file")
+load("images/ET.png", LOGO_ET = "file")
+load("images/EY.png", LOGO_EY = "file")
 load("images/F9.png", LOGO_F9 = "file")
+load("images/FX.png", LOGO_FX = "file")
+load("images/G4.png", LOGO_G4 = "file")
+load("images/IB.png", LOGO_IB = "file")
+load("images/KE.png", LOGO_KE = "file")
+load("images/KL.png", LOGO_KL = "file")
+load("images/LA.png", LOGO_LA = "file")
+load("images/LH.png", LOGO_LH = "file")
+load("images/LXJ.png", LOGO_LXJ = "file")
+load("images/QR.png", LOGO_QR = "file")
+load("images/SK.png", LOGO_SK = "file")
+load("images/SY.png", LOGO_SY = "file")
+load("images/TK.png", LOGO_TK = "file")
 load("images/UA.png", LOGO_UA = "file")
+load("images/VS.png", LOGO_VS = "file")
 load("images/WN.png", LOGO_WN = "file")
+load("images/WS.png", LOGO_WS = "file")
+load("images/XP.png", LOGO_XP = "file")
+load("images/Y4.png", LOGO_Y4 = "file")
 load("render.star", "render")
 load("schema.star", "schema")
 load("time.star", "time")
@@ -47,16 +73,49 @@ DEFAULT_SHOW_EVERY = "0"
 # trip around the rotation, or the app may never get its turn.
 SHOW_FOR_MIN = 2
 
-# The same logos the flightlog_overhead app uses, keyed by IATA code. Any other
-# airline's is fetched.
+# The same logos the flightlog_overhead app uses, keyed by IATA code, or by
+# callsign prefix for operators without one. Any other airline's is fetched.
+# LATAM and Volaris each fly under several codes, and NetJets (1I) is not always
+# reported with one.
 LOCAL_LOGOS = {
+    "1I": LOGO_EJA,
+    "5X": LOGO_5X,
     "AA": LOGO_AA,
+    "AC": LOGO_AC,
+    "AF": LOGO_AF,
+    "AM": LOGO_AM,
     "AS": LOGO_AS,
     "B6": LOGO_B6,
+    "BA": LOGO_BA,
+    "BR": LOGO_BR,
+    "CM": LOGO_CM,
     "DL": LOGO_DL,
+    "EJA": LOGO_EJA,
+    "ET": LOGO_ET,
+    "EY": LOGO_EY,
     "F9": LOGO_F9,
+    "FX": LOGO_FX,
+    "G4": LOGO_G4,
+    "IB": LOGO_IB,
+    "JJ": LOGO_LA,
+    "KE": LOGO_KE,
+    "KL": LOGO_KL,
+    "LA": LOGO_LA,
+    "LH": LOGO_LH,
+    "LP": LOGO_LA,
+    "LXJ": LOGO_LXJ,
+    "N3": LOGO_Y4,
+    "Q6": LOGO_Y4,
+    "QR": LOGO_QR,
+    "SK": LOGO_SK,
+    "SY": LOGO_SY,
+    "TK": LOGO_TK,
     "UA": LOGO_UA,
+    "VS": LOGO_VS,
     "WN": LOGO_WN,
+    "WS": LOGO_WS,
+    "XP": LOGO_XP,
+    "Y4": LOGO_Y4,
 }
 LOGO_BASE = "https://pics.avs.io/32/32"
 LOGO_TTL = 86400
@@ -237,8 +296,9 @@ def logo_columns(airlines):
 
 def airline_logo(airline):
     iata = airline["iata"]
-    if iata in LOCAL_LOGOS:
-        return render.Image(src = LOCAL_LOGOS[iata].readall(), width = LOGO_SIZE, height = LOGO_SIZE)
+    local = LOCAL_LOGOS.get(iata) or LOCAL_LOGOS.get(airline["icao"])
+    if local:
+        return render.Image(src = local.readall(), width = LOGO_SIZE, height = LOGO_SIZE)
     if iata:
         rep = http.get("%s/%s.png" % (LOGO_BASE, iata), ttl_seconds = LOGO_TTL)
         if rep.status_code == 200:
